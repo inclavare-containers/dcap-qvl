@@ -92,6 +92,7 @@ pub struct QuoteVerifier {
     root_ca_der: Vec<u8>,
     allow_service_td: bool,
     allow_debug: bool,
+    allow_expired: bool,
 }
 
 impl QuoteVerifier {
@@ -101,6 +102,7 @@ impl QuoteVerifier {
             root_ca_der,
             allow_service_td: false,
             allow_debug: false,
+            allow_expired: false,
         }
     }
 
@@ -119,6 +121,17 @@ impl QuoteVerifier {
     /// Allow debug-mode enclaves (SGX debug bit, TDX `TUD.DEBUG`). Default `false`.
     pub fn allow_debug(mut self, allow: bool) -> Self {
         self.allow_debug = allow;
+        self
+    }
+
+    /// Allow expired collateral: when `true`, TCB Info / QE Identity whose
+    /// `nextUpdate` is in the past no longer causes a hard verification failure.
+    /// The signatures and certificate chains are still fully verified; only the
+    /// freshness (validity-window) check is relaxed, so the caller can treat
+    /// collateral expiry as a non-fatal, policy-level decision — matching the
+    /// behaviour of the Intel DCAP QVL. Default `false`.
+    pub fn allow_expired(mut self, allow: bool) -> Self {
+        self.allow_expired = allow;
         self
     }
 
@@ -149,6 +162,7 @@ impl QuoteVerifier {
             &self.root_ca_der,
             self.allow_service_td,
             self.allow_debug,
+            self.allow_expired,
             #[cfg(feature = "danger-allow-tcb-override")]
             None::<fn(_) -> _>,
         )
@@ -189,6 +203,7 @@ impl QuoteVerifier {
             &self.root_ca_der,
             self.allow_service_td,
             self.allow_debug,
+            self.allow_expired,
             Some(override_tcb_info),
         )
     }
@@ -289,6 +304,7 @@ fn from_json_core_str<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
 fn verify_tcb_info_signature<C: Config>(
     collateral: &QuoteCollateralV3,
     now: UnixTime,
+    allow_expired: bool,
     crls: &[webpki::CertRevocationList<'_>],
     trust_anchor: rustls_pki_types::TrustAnchor,
 ) -> Result<TcbInfo> {
@@ -313,7 +329,7 @@ fn verify_tcb_info_signature<C: Config>(
     if now.as_secs() < issue_date.timestamp() as u64 {
         bail!("TCBInfo issue date is in the future");
     }
-    if now.as_secs() > next_update.timestamp() as u64 {
+    if !allow_expired && now.as_secs() > next_update.timestamp() as u64 {
         bail!("TCBInfo expired");
     }
 
@@ -350,6 +366,7 @@ fn verify_tcb_info_signature<C: Config>(
 fn verify_qe_identity_signature<C: Config>(
     collateral: &QuoteCollateralV3,
     now: UnixTime,
+    allow_expired: bool,
     crls: &[webpki::CertRevocationList<'_>],
     trust_anchor: rustls_pki_types::TrustAnchor,
 ) -> Result<QeIdentity> {
@@ -371,7 +388,7 @@ fn verify_qe_identity_signature<C: Config>(
     if now.as_secs() < issue_date.timestamp() as u64 {
         bail!("QE Identity issue date is in the future");
     }
-    if now.as_secs() > next_update.timestamp() as u64 {
+    if !allow_expired && now.as_secs() > next_update.timestamp() as u64 {
         bail!("QE Identity expired");
     }
 
@@ -823,6 +840,7 @@ fn verify_impl<C: Config>(
     root_ca_der: &[u8],
     allow_service_td: bool,
     allow_debug: bool,
+    allow_expired: bool,
     #[cfg(feature = "danger-allow-tcb-override")] override_tcb_info: Option<
         impl FnOnce(TcbInfo) -> TcbInfo,
     >,
@@ -869,7 +887,7 @@ fn verify_impl<C: Config>(
 
     // Step 1: Verify TCB Info signature
     let mut tcb_info =
-        verify_tcb_info_signature::<C>(collateral, now, &crls, trust_anchor.clone())?;
+        verify_tcb_info_signature::<C>(collateral, now, allow_expired, &crls, trust_anchor.clone())?;
 
     #[cfg(feature = "danger-allow-tcb-override")]
     {
@@ -884,7 +902,7 @@ fn verify_impl<C: Config>(
 
     // Step 2: Verify QE Identity signature
     let qe_identity =
-        verify_qe_identity_signature::<C>(collateral, now, &crls, trust_anchor.clone())?;
+        verify_qe_identity_signature::<C>(collateral, now, allow_expired, &crls, trust_anchor.clone())?;
     let (expected_qe_id, allowed_qe_versions): (&str, &[u8]) = match tee_type {
         TeeType::Sgx => ("QE", &[2]),
         TeeType::Tdx => ("TD_QE", &[2, 3]),
