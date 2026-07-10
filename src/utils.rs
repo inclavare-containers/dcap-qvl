@@ -111,7 +111,10 @@ pub fn extract_certs<'a>(cert_chain: &'a [u8]) -> Result<Vec<CertificateDer<'a>>
 /// `Ecdsa-Sig-Value` (RFC 5480) using the [`Config::SigEncoder`] of `C`.
 pub fn encode_as_der_with<C: Config>(data: &[u8]) -> Result<Vec<u8>> {
     use crate::config::EcdsaSigEncoder;
-    let (first, second) = data.split_at_checked(32).context("Invalid key length")?;
+    if data.len() < 32 {
+        anyhow::bail!("Invalid key length");
+    }
+    let (first, second) = data.split_at(32);
     C::SigEncoder::encode_ecdsa_sig(first, second)
 }
 
