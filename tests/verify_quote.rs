@@ -744,3 +744,44 @@ fn collateral_signer_must_be_issued_by_root() {
     let err = verify(raw_quote, &forged, now).unwrap_err();
     assert!(err.to_string().contains("QE Identity signer"), "{err:#}");
 }
+
+#[test]
+fn expired_signed_metadata_can_be_appraised_with_current_crls() {
+    use dcap_qvl::{verify::QuoteVerifier, QuotePolicy};
+
+    let quote = include_bytes!("../sample/tdx_quote_td15ex");
+    let collateral: QuoteCollateralV3 =
+        serde_json::from_slice(include_bytes!("../sample/tdx_quote_td15ex_collateral.json"))
+            .unwrap();
+    let verifier = QuoteVerifier::new_prod();
+    // The fixture's QE Identity expires first, then its TCB Info. Its PCK CRL
+    // and signing certificates are still valid at both timestamps.
+    for (metadata, expected) in [
+        (&collateral.qe_identity, "QE Identity expired"),
+        (&collateral.tcb_info, "TCBInfo expired"),
+    ] {
+        let doc: Value = serde_json::from_str(metadata).unwrap();
+        let next =
+            chrono::DateTime::parse_from_rfc3339(doc["nextUpdate"].as_str().unwrap()).unwrap();
+        let now = next.timestamp() as u64 + 1;
+        assert_eq!(
+            verifier
+                .verify(quote, &collateral, now)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        let opt_in = QuoteVerifier::new_prod().allow_expired(true);
+        let claims = opt_in
+            .verify_with_policy(quote, &collateral, now, &QuotePolicy::claims_only(now))
+            .unwrap();
+        assert!(claims.earliest_expiration_date < now);
+        let mut invalid = collateral.clone();
+        invalid.qe_identity_signature[0] ^= 1;
+        let err = opt_in.verify(quote, &invalid, now).unwrap_err().to_string();
+        assert!(
+            err.contains("Signature is invalid for qe_identity"),
+            "{err}"
+        );
+    }
+}

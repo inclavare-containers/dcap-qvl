@@ -270,6 +270,7 @@ pub struct QuoteVerifier<C: Config = crate::configs::DefaultConfig> {
     root_ca_der: Vec<u8>,
     allow_service_td: bool,
     allow_debug: bool,
+    allow_expired: bool,
     config: PhantomData<C>,
 }
 
@@ -279,6 +280,7 @@ pub struct QuoteVerifier<C: Config> {
     root_ca_der: Vec<u8>,
     allow_service_td: bool,
     allow_debug: bool,
+    allow_expired: bool,
     config: PhantomData<C>,
 }
 
@@ -290,6 +292,7 @@ impl QuoteVerifier<crate::configs::DefaultConfig> {
             root_ca_der,
             allow_service_td: false,
             allow_debug: false,
+            allow_expired: false,
             config: PhantomData,
         }
     }
@@ -307,6 +310,7 @@ impl<C: Config> QuoteVerifier<C> {
             root_ca_der,
             allow_service_td: false,
             allow_debug: false,
+            allow_expired: false,
             config: PhantomData,
         }
     }
@@ -317,6 +321,7 @@ impl<C: Config> QuoteVerifier<C> {
             root_ca_der: self.root_ca_der,
             allow_service_td: self.allow_service_td,
             allow_debug: self.allow_debug,
+            allow_expired: self.allow_expired,
             config: PhantomData,
         }
     }
@@ -332,6 +337,14 @@ impl<C: Config> QuoteVerifier<C> {
 
     pub fn allow_debug(mut self, allow: bool) -> Self {
         self.allow_debug = allow;
+        self
+    }
+
+    /// Allow signed TCB Info and QE Identity past their nextUpdate for downstream
+    /// appraisal. Defaults to false. The verification time used for certificate
+    /// chains and CRLs is unchanged.
+    pub fn allow_expired(mut self, allow: bool) -> Self {
+        self.allow_expired = allow;
         self
     }
 
@@ -366,6 +379,7 @@ impl<C: Config> QuoteVerifier<C> {
             &backend,
             self.allow_service_td,
             self.allow_debug,
+            self.allow_expired,
             #[cfg(feature = "danger-allow-tcb-override")]
             None::<fn(TcbInfo) -> TcbInfo>,
         )
@@ -402,6 +416,7 @@ impl<C: Config> QuoteVerifier<C> {
             &backend_for::<C>(),
             self.allow_service_td,
             self.allow_debug,
+            self.allow_expired,
             Some(override_tcb_info),
         )?
         .claims()
@@ -424,6 +439,7 @@ impl<C: Config> QuoteVerifier<C> {
             &backend,
             self.allow_service_td,
             self.allow_debug,
+            self.allow_expired,
             Some(override_tcb_info),
         )
     }
@@ -691,6 +707,7 @@ fn verify_tcb_info_signature(
     collateral: &QuoteCollateralV3,
     tcb_certs: &[CertificateDer<'_>],
     now: UnixTime,
+    allow_expired: bool,
     crls: &[webpki::CertRevocationList<'_>],
     trust_anchor: rustls_pki_types::TrustAnchor,
     backend: &CryptoBackend,
@@ -707,7 +724,7 @@ fn verify_tcb_info_signature(
     if now.as_secs() < issue_date {
         bail!("TCBInfo issue date is in the future");
     }
-    if now.as_secs() > next_update {
+    if !allow_expired && now.as_secs() > next_update {
         bail!("TCBInfo expired");
     }
 
@@ -752,11 +769,13 @@ fn verify_tcb_info_signature(
 // =============================================================================
 
 /// Verify QE Identity collateral: certificate chain, signature, parsing, and expiration check
+#[allow(clippy::too_many_arguments)]
 fn verify_qe_identity_signature(
     collateral: &QuoteCollateralV3,
     qe_id_certs: &[CertificateDer<'_>],
     tcb_info_certs: &[CertificateDer<'_>],
     now: UnixTime,
+    allow_expired: bool,
     crls: &[webpki::CertRevocationList<'_>],
     trust_anchor: rustls_pki_types::TrustAnchor,
     backend: &CryptoBackend,
@@ -773,7 +792,7 @@ fn verify_qe_identity_signature(
     if now.as_secs() < issue_date {
         bail!("QE Identity issue date is in the future");
     }
-    if now.as_secs() > next_update {
+    if !allow_expired && now.as_secs() > next_update {
         bail!("QE Identity expired");
     }
 
@@ -1288,6 +1307,7 @@ fn verify_impl(
     backend: &CryptoBackend,
     allow_service_td: bool,
     allow_debug: bool,
+    allow_expired: bool,
     #[cfg(feature = "danger-allow-tcb-override")] override_tcb_info: Option<
         impl FnOnce(TcbInfo) -> TcbInfo,
     >,
@@ -1344,6 +1364,7 @@ fn verify_impl(
         &collateral,
         &tcb_info_chain,
         now,
+        allow_expired,
         &crls,
         trust_anchor.clone(),
         backend,
@@ -1362,6 +1383,7 @@ fn verify_impl(
         &qe_identity_chain,
         &tcb_info_chain,
         now,
+        allow_expired,
         &crls,
         trust_anchor.clone(),
         backend,
