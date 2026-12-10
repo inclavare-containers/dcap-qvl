@@ -55,7 +55,8 @@
 //!
 //! The top-level [`verify::verify`] selects the backend from enabled features:
 //! `ring` wins when both are on, `rustcrypto` is used when only it is enabled,
-//! and enabling neither is a compile error. Because Cargo features are additive,
+//! and with neither it is unavailable: use [`verify::QuoteVerifier`] with your own
+//! [`config::Config`]. Because Cargo features are additive,
 //! any crate in your dependency tree that enables `ring` makes the top-level
 //! `verify()` use ring — reach for the explicit modules to avoid surprises.
 //!
@@ -63,21 +64,30 @@
 //!
 //! ```toml
 //! # Default: both backends, std, the PCCS collateral client, and x509 parsing.
-//! dcap-qvl = "0.5"
+//! dcap-qvl = "0.6"
 //!
-//! # Minimal verifier for WASM / on-chain (smaller, ring only, no_std-friendly):
-//! dcap-qvl = { version = "0.5", default-features = false, features = ["std", "ring"] }
+//! # Minimal verifier for WASM / on-chain (no PCCS client):
+//! dcap-qvl = { version = "0.6", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
 //! ```
 //!
 //! `no_std` builds are supported by disabling default features. The `report`
 //! feature pulls in the async PCCS collateral client (`reqwest` + `tokio`); drop
 //! it for offline verification on size-constrained targets.
+//!
+//! # On-chain gas
+//!
+//! On `wasm32`, `rustcrypto` verifies signatures faster than `ring`. On NEAR a
+//! full `verify` costs about 98 TGas with `rustcrypto` and 124 TGas with `ring`,
+//! built with `opt-level = 3`. Size-oriented profiles cost much more gas:
+//! `opt-level = "z"` raises it to about 169 TGas with `rustcrypto` and 135 TGas
+//! with `ring`. See `tests/near` in the repository for the benchmark.
 
 #![cfg_attr(all(not(test), not(feature = "std")), no_std)]
 
 #[macro_use]
 extern crate alloc;
 
+use alloc::{string::String, vec::Vec};
 use scale::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
@@ -111,6 +121,15 @@ pub struct QuoteCollateralV3 {
     pub pck_certificate_chain: Option<String>,
 }
 
+impl From<&QuoteCollateralV3> for QuoteCollateralV3 {
+    fn from(value: &QuoteCollateralV3) -> Self {
+        value.clone()
+    }
+}
+
+#[cfg(all(feature = "report", not(feature = "_anycrypto")))]
+compile_error!("the `report` feature requires the `ring` or `rustcrypto` feature");
+
 #[cfg(feature = "report")]
 pub mod collateral;
 
@@ -121,7 +140,7 @@ pub use collateral::PHALA_PCCS_URL;
 pub mod http;
 
 pub mod config;
-#[cfg(feature = "default-x509")]
+#[cfg(all(feature = "default-x509", feature = "_anycrypto"))]
 pub mod configs;
 pub mod crypto;
 pub mod oids;
@@ -132,11 +151,21 @@ pub mod x509;
 
 mod constants;
 pub mod intel;
-mod qe_identity;
+pub mod policy;
+pub mod qe_identity;
 pub mod tcb_info;
 mod utils;
 
-pub use constants::INTEL_QE_VENDOR_ID;
+pub use constants::{CpuSvn, Fmspc, MrEnclave, MrSigner, Svn, INTEL_QE_VENDOR_ID};
+pub use policy::{
+    PckCertFlag, PckIdentity, PlatformInfo, Policy, QeInfo, QuoteClaims, QuotePolicy,
+    QuotePolicyConfig, TcbVerdict,
+};
+pub use qe_identity::{QeIdentity, QeTcb, QeTcbLevel};
+pub use tcb_info::{
+    SvnComponent, SvnShortfall, Tcb, TcbComponents, TcbInfo, TcbLevel, TcbStatus,
+    TcbStatusWithAdvisory,
+};
 
 pub mod quote;
 pub mod verify;

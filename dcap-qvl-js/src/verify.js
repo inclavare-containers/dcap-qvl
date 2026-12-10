@@ -124,10 +124,13 @@ function verifyImpl(rawQuote, collateral, nowSecs, rootCaDer, allowDebug = false
     const pckCrl = typeof collateral.pck_crl === 'string'
         ? Buffer.from(collateral.pck_crl, 'hex')
         : Buffer.from(collateral.pck_crl);
-    const crls = [rootCaCrl, pckCrl];
-
-    // Check root CA against CRL
-    checkSingleCertCrl(rootCaDer, crls, nowSecs);
+    const crls = utils.validateCollateralCrls(
+        rootCaDer,
+        collateral.pck_crl_issuer_chain,
+        rootCaCrl,
+        pckCrl,
+        nowSecs,
+    );
 
     // Verify TCB info certificate chain and signature
     const tcbLeafCerts = utils.extractCerts(Buffer.from(collateral.tcb_info_issuer_chain));
@@ -142,6 +145,9 @@ function verifyImpl(rawQuote, collateral, nowSecs, rootCaDer, allowDebug = false
         crls,
         rootCaDer
     );
+    if (!Buffer.from(tcbLeafCerts[1]).equals(Buffer.from(rootCaDer))) {
+        throw new Error('TCB Info signer must be issued directly by the root CA');
+    }
 
     // Verify TCB info signature
     const tcbInfoSig = typeof collateral.tcb_info_signature === 'string'
@@ -189,6 +195,9 @@ function verifyImpl(rawQuote, collateral, nowSecs, rootCaDer, allowDebug = false
         crls,
         rootCaDer
     );
+    if (!Buffer.from(qeIdCerts[1]).equals(Buffer.from(rootCaDer))) {
+        throw new Error('QE Identity signer must be issued directly by the root CA');
+    }
 
     // Verify QE Identity signature
     const qeIdSig = typeof collateral.qe_identity_signature === 'string'
@@ -344,11 +353,18 @@ function verifyImpl(rawQuote, collateral, nowSecs, rootCaDer, allowDebug = false
     const platformTcbStatus = matchPlatformTcb(tcbInfo, quote, cpuSvn, pceSvn);
 
     // Step 9 & 10: QE TCB matching is done in verifyQeIdentityPolicy, merge statuses
-    const finalStatus = platformTcbStatus.merge(qeTcbStatus);
+    let finalStatus = platformTcbStatus.launch.merge(qeTcbStatus);
+    const currentStatus = platformTcbStatus.current && platformTcbStatus.current.merge(qeTcbStatus);
 
-    // Reject invalid TCB status (including Revoked)
-    if (!finalStatus.isValid()) {
-        throw new Error(`TCB status is invalid: ${finalStatus.status}`);
+    // Reject invalid TCB status (including Revoked). Unlike Intel QVL, this
+    // also covers the current TCB of a TD 1.5.
+    for (const status of [finalStatus, currentStatus]) {
+        if (status && !status.isValid()) {
+            throw new Error(`TCB status is invalid: ${status.status}`);
+        }
+    }
+    if (currentStatus) {
+        finalStatus = finalStatus.checkForRelaunch(currentStatus);
     }
 
     // Validate attributes
@@ -359,6 +375,54 @@ function verifyImpl(rawQuote, collateral, nowSecs, rootCaDer, allowDebug = false
 
 // Step 8: Match Platform TCB
 function matchPlatformTcb(tcbInfo, quote, cpuSvn, pceSvn) {
+    if (quote.header.teeType !== TEE_TYPE_TDX) {
+        const tcbLevel = findTcbLevel(tcbInfo, cpuSvn, pceSvn, null);
+        return { launch: new TcbStatus(tcbLevel.tcbStatus, [...tcbLevel.advisoryIDs]), current: null };
+    }
+
+    const tdReport = quote.report.asTd10();
+    if (!tdReport) {
+        throw new Error('Failed to get TD10 report');
+    }
+    const launch = evaluateTdxTcb(tcbInfo, cpuSvn, pceSvn, tdReport.teeTcbSvn);
+    verifyTdxModuleIdentity(tcbInfo, tdReport);
+
+    // A TD 1.5 report also carries the current TCB, which differs from the
+    // launch TCB after a TD-preserving module update. Like Intel QVL, require
+    // it to be appraisable too.
+    const td15 = quote.report.asTd15();
+    if (!td15) {
+        return { launch, current: null };
+    }
+    try {
+        return { launch, current: evaluateTdxTcb(tcbInfo, cpuSvn, pceSvn, td15.teeTcbSvn2) };
+    } catch (e) {
+        throw new Error('Failed to evaluate the current TDX TCB (TEE_TCB_SVN2)', { cause: e });
+    }
+}
+
+// TCB statuses Intel QVL accepts in each collateral structure
+const TCB_INFO_STATUSES = [
+    'UpToDate',
+    'OutOfDate',
+    'ConfigurationNeeded',
+    'Revoked',
+    'OutOfDateConfigurationNeeded',
+    'SWHardeningNeeded',
+    'ConfigurationAndSWHardeningNeeded',
+];
+const TDX_MODULE_STATUSES = ['UpToDate', 'OutOfDate', 'Revoked'];
+const QE_IDENTITY_STATUSES = ['UpToDate', 'OutOfDate', 'ConfigurationNeeded', 'Revoked', 'OutOfDateConfigurationNeeded'];
+
+// Reject a TCB status that Intel QVL does not accept for the given collateral structure
+function ensureValidStatus(status, valid, structure) {
+    if (!valid.includes(status)) {
+        throw new Error(`Unrecognized TCB status ${status} in ${structure}`);
+    }
+}
+
+// Find the first TCB level whose components are all met by the platform
+function findTcbLevel(tcbInfo, cpuSvn, pceSvn, teeTcbSvn) {
     for (const tcbLevel of tcbInfo.tcbLevels) {
         // Check PCE SVN
         if (pceSvn < tcbLevel.tcb.pcesvn) {
@@ -367,8 +431,8 @@ function matchPlatformTcb(tcbInfo, quote, cpuSvn, pceSvn) {
 
         // Check SGX components
         const sgxComponents = tcbLevel.tcb.sgxtcbcomponents.map(c => c.svn);
-        if (sgxComponents.length === 0) {
-            throw new Error('No SGX components in the TCB info');
+        if (sgxComponents.length !== cpuSvn.length) {
+            throw new Error(`SGX component count mismatch: expected ${cpuSvn.length}, got ${sgxComponents.length}`);
         }
 
         if (!compareSvnArrays(cpuSvn, sgxComponents)) {
@@ -376,27 +440,100 @@ function matchPlatformTcb(tcbInfo, quote, cpuSvn, pceSvn) {
         }
 
         // Check TDX components for TDX quotes
-        if (quote.header.teeType === TEE_TYPE_TDX) {
-            const tdReport = quote.report.asTd10();
-            if (!tdReport) {
-                throw new Error('Failed to get TD10 report');
-            }
-
+        if (teeTcbSvn) {
             const tdxComponents = tcbLevel.tcb.tdxtcbcomponents.map(c => c.svn);
-            if (tdxComponents.length === 0) {
-                throw new Error('No TDX components in the TCB info');
+            if (tdxComponents.length !== teeTcbSvn.length) {
+                throw new Error(`TDX component count mismatch: expected ${teeTcbSvn.length}, got ${tdxComponents.length}`);
             }
 
-            if (!compareSvnArrays(tdReport.teeTcbSvn, tdxComponents)) {
+            // Like Intel QVL, a non-zero module version leaves the module SVNs
+            // (indices 0 and 1) to the TDX module identity evaluation
+            if (!compareSvnArrays(teeTcbSvn, tdxComponents, teeTcbSvn[1] > 0 ? 2 : 0)) {
                 continue;
             }
         }
 
-        // Found matching TCB level
-        return new TcbStatus(tcbLevel.tcbStatus, [...tcbLevel.advisoryIDs]);
+        ensureValidStatus(tcbLevel.tcbStatus, TCB_INFO_STATUSES, 'TCB Info');
+        return tcbLevel;
     }
 
     throw new Error('No matching TCB level found');
+}
+
+// Match the platform TCB level for teeTcbSvn and converge it with the TDX
+// module TCB level selected by the same SVNs
+function evaluateTdxTcb(tcbInfo, cpuSvn, pceSvn, teeTcbSvn) {
+    const tcbLevel = findTcbLevel(tcbInfo, cpuSvn, pceSvn, teeTcbSvn);
+    const status = new TcbStatus(tcbLevel.tcbStatus, [...tcbLevel.advisoryIDs]);
+    const moduleLevel = matchTdxModuleLevel(tcbInfo, teeTcbSvn);
+    if (!moduleLevel) {
+        return status;
+    }
+    return status.merge(new TcbStatus(moduleLevel.tcbStatus, moduleLevel.advisoryIDs));
+}
+
+// The module identity selected by the module version (teeTcbSvn[1]), or null
+// if the version is 0
+function tdxModuleIdentity(tcbInfo, teeTcbSvn) {
+    const moduleVersion = teeTcbSvn[1];
+    if (moduleVersion === 0) {
+        return null;
+    }
+    const wantedId = `TDX_${moduleVersion.toString(16).toUpperCase().padStart(2, '0')}`;
+    const identity = tcbInfo.tdxModuleIdentities.find(id => id.id.toUpperCase() === wantedId);
+    if (!identity) {
+        throw new Error(`No TDX module identity with id ${wantedId} found in TCB Info`);
+    }
+    return identity;
+}
+
+// The module TCB level met by the module ISVSVN (teeTcbSvn[0])
+function matchTdxModuleLevel(tcbInfo, teeTcbSvn) {
+    const identity = tdxModuleIdentity(tcbInfo, teeTcbSvn);
+    if (!identity) {
+        return null;
+    }
+    const moduleIsvsvn = teeTcbSvn[0];
+    const level = identity.tcbLevels.find(l => moduleIsvsvn >= l.tcb.isvsvn);
+    if (!level) {
+        throw new Error(`TDX module ISVSVN ${moduleIsvsvn} is below minimum required from TDX module TCB levels`);
+    }
+    ensureValidStatus(level.tcbStatus, TDX_MODULE_STATUSES, 'TDX module identity');
+    return level;
+}
+
+// Verify the TD report's SEAM module signer and attributes against the TCB Info
+function verifyTdxModuleIdentity(tcbInfo, tdReport) {
+    if (!tcbInfo.tdxModule) {
+        throw new Error('TDX TCB Info is missing tdxModule field');
+    }
+    const expected = tdxModuleIdentity(tcbInfo, tdReport.teeTcbSvn) || tcbInfo.tdxModule;
+
+    const mrSignerSeam = Buffer.from(tdReport.mrSignerSeam);
+    if (!mrSignerSeam.equals(Buffer.from(expected.mrsigner, 'hex'))) {
+        throw new Error(`TDX module MRSIGNER mismatch: expected ${expected.mrsigner.toUpperCase()}, got ${mrSignerSeam.toString('hex').toUpperCase()}`);
+    }
+
+    const attributes = Buffer.from(expected.attributes, 'hex');
+    const mask = Buffer.from(expected.attributesMask, 'hex');
+    if (attributes.length !== 8 || mask.length !== 8) {
+        throw new Error('Invalid TDX module attributes or attributesMask length');
+    }
+    for (let i = 0; i < 8; i++) {
+        const actual = tdReport.seamAttributes[i];
+        const expectedMasked = attributes[i] & mask[i];
+        const actualMasked = actual & mask[i];
+        if (expectedMasked !== actualMasked) {
+            throw new Error(`TDX module SEAMATTRIBUTES mismatch at byte ${i}: expected ${hexByte(expectedMasked)} (masked), got ${hexByte(actualMasked)} (masked)`);
+        }
+        if ((actual & ~mask[i]) !== 0) {
+            throw new Error(`TDX module SEAMATTRIBUTES has bits set outside mask at byte ${i}`);
+        }
+    }
+}
+
+function hexByte(value) {
+    return value.toString(16).padStart(2, '0').toUpperCase();
 }
 
 // Step 6 & 9: Verify QE Report policy and match QE TCB
@@ -448,6 +585,7 @@ function verifyQeIdentityPolicy(qeReport, qeIdentity) {
 function matchQeTcbLevel(isvSvn, tcbLevels) {
     for (const tcbLevel of tcbLevels) {
         if (isvSvn >= tcbLevel.tcb.isvsvn) {
+            ensureValidStatus(tcbLevel.tcbStatus, QE_IDENTITY_STATUSES, 'QE Identity');
             return new TcbStatus(tcbLevel.tcbStatus, [...tcbLevel.advisoryIDs]);
         }
     }
@@ -463,14 +601,10 @@ function matchQeTcbLevel(isvSvn, tcbLevels) {
 }
 
 // Compare SVN arrays (must be >= for each component)
-function compareSvnArrays(actual, required) {
-    if (actual.length !== required.length) {
-        return false;
-    }
-
+function compareSvnArrays(actual, required, start = 0) {
     // Component-wise comparison: every actual[i] must be >= required[i]
     // This matches the Rust implementation: cpu_svn.iter().zip(&sgx_components).any(|(a, b)| a < b)
-    for (let i = 0; i < actual.length; i++) {
+    for (let i = start; i < actual.length; i++) {
         if (actual[i] < required[i]) {
             return false;
         }
@@ -483,9 +617,15 @@ function validateAttrs(report, allowDebug = false, allowServiceTd = false) {
     if (report.type === 'sgx') {
         validateSgx(report.data, allowDebug);
     } else if (report.type === 'td10') {
-        validateTd10(report.data, allowDebug);
+        // A TD with service TDs never gets a TD 1.0 body: Intel's TDQE emits a v5 quote for it.
+        validateTd10(report.data, allowDebug, false);
     } else if (report.type === 'td15') {
         validateTd15(report.data, allowDebug, allowServiceTd);
+    } else if (report.type === 'td15ex') {
+        // Same checks as TDX 1.5, as in Intel's QVL: the 1.5ex fields carry no attributes to validate.
+        validateTd15(report.data.base, allowDebug, allowServiceTd);
+    } else {
+        throw new Error(`Unsupported report type: ${report.type}`);
     }
 }
 
@@ -497,19 +637,24 @@ function validateSgx(report, allowDebug = false) {
     }
 }
 
-function validateTd10(report, allowDebug = false) {
+function validateTd10(report, allowDebug = false, allowServtdExt = false) {
     const tdAttrs = parseTdAttributes(report.tdAttributes);
 
-    // TUD bit 0 is DEBUG; bits 7:1 are reserved and must always be zero.
-    if ((tdAttrs.tud & ~0x01) !== 0) {
-        throw new Error('Reserved bits in TD attributes are set');
-    }
     if ((tdAttrs.tud & 0x01) !== 0 && !allowDebug) {
         throw new Error('Debug mode is enabled');
     }
+    if ((tdAttrs.tud & 0x70) !== 0 && !allowDebug) {
+        throw new Error('TD profiling is enabled');
+    }
 
-    if (tdAttrs.sec.reservedLower !== 0 || tdAttrs.sec.reservedBit29 || tdAttrs.other.reserved !== 0) {
+    if (tdAttrs.reserved !== 0n) {
         throw new Error('Reserved bits in TD attributes are set');
+    }
+    if (tdAttrs.sec.migratable) {
+        throw new Error('TD migration is enabled');
+    }
+    if (tdAttrs.sec.servtdExt && !allowServtdExt) {
+        throw new Error('SERVTD_EXT is enabled');
     }
 
     if (!tdAttrs.sec.septVeDisable) {
@@ -525,66 +670,43 @@ function validateTd15(report, allowDebug = false, allowServiceTd = false) {
         }
     }
 
-    validateTd10(report.base, allowDebug);
+    validateTd10(report.base, allowDebug, allowServiceTd);
 }
 
+function ones(start, end) {
+    const first = BigInt(start);
+    const last = BigInt(end);
+    return ((1n << (last - first + 1n)) - 1n) << first;
+}
+
+// Intel TDX Module ABI Specification 348551-008US, Table 3.23:
+// https://www.intel.com/content/www/us/en/content-details/865802/intel-tdx-module-abi-specification.html
+const TD_ATTRIBUTES_RESERVED_MBZ_MASK =
+    ones(1, 3) | ones(7, 15) | ones(23, 26) | ones(32, 61);
+
 function parseTdAttributes(input) {
+    const bytes = Uint8Array.from(input);
+    const attributes = new DataView(bytes.buffer).getBigUint64(0, true);
+    const isSet = bit => (attributes & ones(bit, bit)) !== 0n;
     const tud = input[0];
-
-    // Extract SEC flags
-    const reservedLower = ((input[3] & 0x0f) << 16) | (input[2] << 8) | input[1];
-    const septVeDisable = (input[3] & 0x10) !== 0;
-    const reservedBit29 = (input[3] & 0x20) !== 0;
-    const pks = (input[3] & 0x40) !== 0;
-    const kl = (input[3] & 0x80) !== 0;
-
-    // Extract OTHER flags
-    const reservedOther = ((input[7] & 0x7f) << 24) | (input[6] << 16) | (input[5] << 8) | input[4];
-    const perfmon = (input[7] & 0x80) !== 0;
 
     return {
         tud,
         sec: {
-            reservedLower,
-            septVeDisable,
-            reservedBit29,
-            pks,
-            kl,
+            icssd: isSet(16),
+            servtdExt: isSet(17),
+            lass: isSet(27),
+            septVeDisable: isSet(28),
+            migratable: isSet(29),
+            pks: isSet(30),
+            kl: isSet(31),
         },
         other: {
-            reserved: reservedOther,
-            perfmon,
+            tpa: isSet(62),
+            perfmon: isSet(63),
         },
+        reserved: attributes & TD_ATTRIBUTES_RESERVED_MBZ_MASK,
     };
-}
-
-// Check single certificate against CRL
-function checkSingleCertCrl(certDer, crlDers, nowSecs) {
-    const cert = utils.Certificate.decode(certDer, 'der');
-    const certSerial = cert.tbsCertificate.serialNumber.toString();
-
-    for (const crlDer of crlDers) {
-        const crlBuffer = Buffer.isBuffer(crlDer) ? crlDer : Buffer.from(crlDer);
-
-        try {
-            const crl = utils.CertificateList.decode(crlBuffer, 'der');
-
-            if (crl.tbsCertList.revokedCertificates) {
-                for (const revokedCert of crl.tbsCertList.revokedCertificates) {
-                    const revokedSerial = revokedCert.userCertificate.toString();
-
-                    if (certSerial === revokedSerial) {
-                        throw new Error('Certificate is revoked');
-                    }
-                }
-            }
-        } catch (e) {
-            if (e.message === 'Certificate is revoked') {
-                throw e;
-            }
-            // Ignore CRL parse errors
-        }
-    }
 }
 
 // Verify ECDSA signature using certificate

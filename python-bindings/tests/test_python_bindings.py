@@ -107,10 +107,29 @@ class TestWithSampleData:
 
         collateral = dcap_qvl.QuoteCollateralV3.from_json(json.dumps(collateral_json))
 
-        # Note: We use a timestamp that might make the test pass
-        # In a real scenario, you'd use the current time or a known good time
-        result = dcap_qvl.verify(quote_data, collateral, 1234567890)
+        # Pick a time inside the signed collateral JSON validity windows rather
+        # than a hard-coded pre-DCAP timestamp.
+        from datetime import datetime
 
-        assert isinstance(result, dcap_qvl.VerifiedReport)
-        assert isinstance(result.status, str)
-        assert isinstance(result.advisory_ids, list)
+        issue_dates = [
+            json.loads(collateral_json["tcb_info"])["issueDate"],
+            json.loads(collateral_json["qe_identity"])["issueDate"],
+        ]
+        # `fromisoformat` only accepts a trailing "Z" on Python >= 3.11.
+        now = max(
+            int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+            for value in issue_dates
+        )
+
+        report = dcap_qvl.verify(quote_data, collateral, now)
+        assert isinstance(report, dcap_qvl.VerifiedReport)
+
+        claims = dcap_qvl.QuoteVerifier().verify_with_policy(
+            quote_data, collateral, now, dcap_qvl.QuotePolicy.claims_only(now)
+        )
+        assert isinstance(claims, dcap_qvl.QuoteClaims)
+        claims = json.loads(claims.to_json())
+        assert "tcb" in claims
+        assert "platform" in claims
+        assert "qe" in claims
+        assert "report" in claims

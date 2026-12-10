@@ -150,7 +150,19 @@ pub struct TDAttributes {
 
     /// OTHER attributes that do not impact the security of the TD (bits 63:32)
     pub other: OTHERFlags,
+
+    /// Bits that the TDX 1.5 ABI requires attestation verifiers to reject.
+    pub reserved: u64,
 }
+
+const fn ones(range: core::ops::RangeInclusive<u32>) -> u64 {
+    (u64::MAX << *range.start()) & !(u64::MAX << *range.end() << 1)
+}
+
+// Intel TDX Module ABI Specification 348551-008US, Table 3.23:
+// https://www.intel.com/content/www/us/en/content-details/865802/intel-tdx-module-abi-specification.html
+const TD_ATTRIBUTES_RESERVED_MBZ_MASK: u64 =
+    ones(1..=3) | ones(7..=15) | ones(23..=26) | ones(32..=61);
 
 /// TUD (TD Under Debug) flags (bits 7:0)
 #[derive(Debug, Clone)]
@@ -166,27 +178,33 @@ pub struct TUDFlags {
 /// SEC attributes that may impact the security of the TD (bits 31:8)
 #[derive(Debug, Clone)]
 pub struct SECFlags {
-    /// Reserved for future SEC flags - must be 0 (bits 27:8)
-    pub reserved_lower: u32,
+    /// ICSSD: Enable instruction-count based single-step defense
+    pub icssd: bool,
+
+    /// SERVTD_EXT: Include a hash of SERVTD_EXT_STRUCT in TDREPORT_STRUCT
+    pub servtd_ext: bool,
+
+    /// LASS: TD is allowed to use Linear Address Space Separation
+    pub lass: bool,
 
     /// SEPT_VE_DISABLE: Disable EPT violation conversion to #VE on TD access of PENDING pages
     pub sept_ve_disable: bool,
 
-    /// Reserved for future SEC flags - must be 0 (bit 29)
-    pub reserved_bit29: bool,
+    /// MIGRATABLE: TD is migratable using a Migration TD
+    pub migratable: bool,
 
     /// PKS: TD is allowed to use Supervisor Protection Keys
     pub pks: bool,
 
-    /// KL: TD is allowed to use Key Locker
+    /// KL: TD is allowed to use Key Locker (reserved since ABI 348551-008US)
     pub kl: bool,
 }
 
 /// OTHER attributes that do not impact the security of the TD (bits 63:32)
 #[derive(Debug, Clone)]
 pub struct OTHERFlags {
-    /// Reserved for future OTHER flags - must be 0 (bits 62:32)
-    pub reserved: u32,
+    /// TPA: TD is a TDX Connect Provisioning Agent
+    pub tpa: bool,
 
     /// PERFMON: TD is allowed to use Perfmon and PERF_METRICS capabilities
     pub perfmon: bool,
@@ -194,36 +212,70 @@ pub struct OTHERFlags {
 
 impl TDAttributes {
     pub fn parse(input: [u8; 8]) -> Result<Self, scale::Error> {
+        let attributes = u64::from_le_bytes(input);
+        let is_set = |bit: u32| attributes & ones(bit..=bit) != 0;
         let tud = input[0];
-        // Extract SEC flags (27:8 bits, bytes 1-3 and part of byte 4)
-        let reserved_lower =
-            (((input[3] & 0x0f) as u32) << 16) | ((input[2] as u32) << 8) | (input[1] as u32);
-        let sept_ve_disable = (input[3] & 0x10) != 0; // Bit 28
-        let reserved_bit29 = (input[3] & 0x20) != 0; // Bit 29
-        let pks = (input[3] & 0x40) != 0; // Bit 30
-        let kl = (input[3] & 0x80) != 0; // Bit 31
+        let icssd = is_set(16);
+        let servtd_ext = is_set(17);
+        let lass = is_set(27);
+        let sept_ve_disable = is_set(28);
+        let migratable = is_set(29);
+        let pks = is_set(30);
+        let kl = is_set(31);
 
-        // Extract OTHER flags (bytes 4-7)
-        let reserved_other = ((input[7] as u32) << 24)
-            | ((input[6] as u32) << 16)
-            | ((input[5] as u32) << 8)
-            | ((input[4] as u32) & 0x7F);
-        let perfmon = (input[7] & 0x80) != 0; // Bit 63
+        let tpa = is_set(62);
+        let perfmon = is_set(63);
 
         Ok(TDAttributes {
             tud,
             sec: SECFlags {
-                reserved_lower,
+                icssd,
+                servtd_ext,
+                lass,
                 sept_ve_disable,
-                reserved_bit29,
+                migratable,
                 pks,
                 kl,
             },
-            other: OTHERFlags {
-                reserved: reserved_other,
-                perfmon,
-            },
+            other: OTHERFlags { tpa, perfmon },
+            reserved: attributes & TD_ATTRIBUTES_RESERVED_MBZ_MASK,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod td_attributes_tests {
+    use super::{ones, TDAttributes};
+
+    #[test]
+    fn reserved_matches_tdx_1_5_mbz_bits() {
+        let defined = [
+            0_u32, 4, 5, 6, 16, 17, 18, 19, 20, 21, 22, 27, 28, 29, 30, 31, 62, 63,
+        ];
+        for bit in 0..64 {
+            let attributes = TDAttributes::parse(ones(bit..=bit).to_le_bytes()).unwrap();
+            assert_eq!(
+                attributes.reserved == 0,
+                defined.contains(&bit),
+                "bit {bit}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_new_tdx_1_5_flags() {
+        let value = ones(16..=22) | ones(27..=27) | ones(29..=29) | ones(31..=31) | ones(62..=63);
+        let attributes = TDAttributes::parse(value.to_le_bytes()).unwrap();
+
+        assert!(attributes.sec.icssd);
+        assert!(attributes.sec.servtd_ext);
+        assert!(attributes.sec.lass);
+        assert!(attributes.sec.migratable);
+        assert!(attributes.sec.kl);
+        assert!(attributes.other.tpa);
+        assert!(attributes.other.perfmon);
+        assert_eq!(attributes.reserved, 0);
     }
 }
 
@@ -276,6 +328,55 @@ pub struct TDReport15 {
     pub tee_tcb_svn2: [u8; 16],
     #[serde(with = "serde_bytes")]
     pub mr_service_td: [u8; 48],
+}
+
+/// TD report for TDX 1.5ex: quote v5 body type 4 (`sgx_report2_body_v1_5_ex_t` in Intel's
+/// `sgx_quote_5.h`), the TDX 1.5 report followed by the fields below. Intel's QVL verifies it
+/// like a TDX 1.5 report (same TCB fields), with no extra checks on the added fields.
+///
+/// Intel's TDQE fills the service TD fields (`init_service_td_hash` through
+/// `cur_service_td_attributes`) from SERVTD_EXT_STRUCT only for a TD with the SERVTD_EXT
+/// attribute, setting `mr_service_td` to `init_service_td_hash`; otherwise they are zero.
+/// The initial platform TCB (`init_cpu_svn`, `init_tee_tcb_svn`, `init_tee_fmspc`) is not
+/// appraised.
+#[derive(
+    Decode, Encode, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "borsh", derive(BorshSerialize, BorshDeserialize))]
+#[cfg_attr(feature = "borsh_schema", derive(BorshSchema))]
+pub struct TDReport15Ex {
+    pub base: TDReport15,
+    /// VM index: 0 for an unpartitioned TD or the L1 VMM, 1-3 for TD VMs 1-3.
+    /// Only the L1 VMM can call TDG.MR.REPORT, so this is the VM it requested the report for.
+    pub vmid: u8,
+    /// TD instance statistically unique ID: regenerated on TD relaunch, preserved on TD-preserving update and migration.
+    #[serde(with = "serde_bytes")]
+    pub td_id: [u8; 32],
+    /// Hash of the device information CBOR.
+    #[serde(with = "serde_bytes")]
+    pub dev_info: [u8; 48],
+    /// SERVTD_HASH of the service TDs bound when the TD was created.
+    #[serde(with = "serde_bytes")]
+    pub init_service_td_hash: [u8; 48],
+    /// Attributes of the service TD bound when the TD was created.
+    #[serde(with = "serde_bytes")]
+    pub init_service_td_attributes: [u8; 8],
+    /// TD's initial CPUSVN from creation.
+    #[serde(with = "serde_bytes")]
+    pub init_cpu_svn: [u8; 16],
+    /// TD's initial TEE_TCB_SVN from creation.
+    #[serde(with = "serde_bytes")]
+    pub init_tee_tcb_svn: [u8; 16],
+    /// Model information of the platform INIT_TEE_TCB_SVN was captured on.
+    #[serde(with = "serde_bytes")]
+    pub init_tee_fmspc: [u8; 12],
+    /// SERVTD_HASH of the currently bound service TDs. Unlike `base.mr_service_td`,
+    /// which is the initial hash, this reflects bindings made after TD creation.
+    #[serde(with = "serde_bytes")]
+    pub cur_service_td_hash: [u8; 48],
+    /// Attributes of the currently bound service TD.
+    #[serde(with = "serde_bytes")]
+    pub cur_service_td_attributes: [u8; 8],
 }
 
 #[derive(Decode, Encode, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -460,10 +561,14 @@ fn decode_auth_data(ver: u16, input: &mut &[u8]) -> Result<AuthData, scale::Erro
 #[derive(Decode, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "borsh", derive(BorshSerialize, BorshDeserialize))]
 #[cfg_attr(feature = "borsh_schema", derive(BorshSchema))]
+// The TD 1.5ex report (885 bytes) is the largest variant; boxing it would add an allocation per
+// parsed quote and change the variant's type for every caller, for little saving.
+#[allow(clippy::large_enum_variant)]
 pub enum Report {
     SgxEnclave(EnclaveReport),
     TD10(TDReport10),
     TD15(TDReport15),
+    TD15Ex(TDReport15Ex),
 }
 
 impl Report {
@@ -475,6 +580,7 @@ impl Report {
         match self {
             Report::TD10(report) => Some(report),
             Report::TD15(report) => Some(&report.base),
+            Report::TD15Ex(report) => Some(&report.base.base),
             _ => None,
         }
     }
@@ -482,6 +588,14 @@ impl Report {
     pub fn as_td15(&self) -> Option<&TDReport15> {
         match self {
             Report::TD15(report) => Some(report),
+            Report::TD15Ex(report) => Some(&report.base),
+            _ => None,
+        }
+    }
+
+    pub fn as_td15_ex(&self) -> Option<&TDReport15Ex> {
+        match self {
+            Report::TD15Ex(report) => Some(report),
             _ => None,
         }
     }
@@ -490,6 +604,15 @@ impl Report {
         match self {
             Report::SgxEnclave(report) => Some(report),
             _ => None,
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        match self {
+            Report::SgxEnclave(_) => ENCLAVE_REPORT_BYTE_LEN,
+            Report::TD10(_) => TD_REPORT10_BYTE_LEN,
+            Report::TD15(_) => TD_REPORT15_BYTE_LEN,
+            Report::TD15Ex(_) => TD_REPORT15_EX_BYTE_LEN,
         }
     }
 }
@@ -535,7 +658,13 @@ impl Decode for Quote {
                     BODY_TD_REPORT15_TYPE => {
                         report = Report::TD15(TDReport15::decode(input)?);
                     }
+                    BODY_TD_REPORT15_EX_TYPE => {
+                        report = Report::TD15Ex(TDReport15Ex::decode(input)?);
+                    }
                     _ => return Err(scale::Error::from("Unsupported body type")),
+                }
+                if body.size as usize != report.byte_len() {
+                    return Err(scale::Error::from("Invalid body size"));
                 }
             }
             _ => return Err(scale::Error::from("Unsupported quote version")),
@@ -576,6 +705,10 @@ impl Encode for Quote {
                     body_type: BODY_TD_REPORT15_TYPE,
                     size: TD_REPORT15_BYTE_LEN as u32,
                 },
+                Report::TD15Ex(_) => Body {
+                    body_type: BODY_TD_REPORT15_EX_TYPE,
+                    size: TD_REPORT15_EX_BYTE_LEN as u32,
+                },
             };
             body.encode_to(output);
         }
@@ -585,6 +718,7 @@ impl Encode for Quote {
             Report::SgxEnclave(report) => report.encode_to(output),
             Report::TD10(report) => report.encode_to(output),
             Report::TD15(report) => report.encode_to(output),
+            Report::TD15Ex(report) => report.encode_to(output),
         }
 
         // Encode auth data with length prefix
@@ -600,7 +734,7 @@ impl Quote {
     /// Parse a TEE quote from a byte slice.
     pub fn parse(quote: &[u8]) -> Result<Self> {
         let mut input = quote;
-        let quote = Quote::decode(&mut input)?;
+        let quote = Quote::decode(&mut input).map_err(anyhow::Error::msg)?;
         Ok(quote)
     }
 
@@ -617,13 +751,9 @@ impl Quote {
     }
 
     /// Get the length of signed data in the quote.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn signed_length(&self) -> usize {
-        let mut len = match self.report {
-            Report::SgxEnclave(_) => HEADER_BYTE_LEN + ENCLAVE_REPORT_BYTE_LEN,
-            Report::TD10(_) => HEADER_BYTE_LEN + TD_REPORT10_BYTE_LEN,
-            Report::TD15(_) => HEADER_BYTE_LEN + TD_REPORT15_BYTE_LEN,
-        };
-        #[allow(clippy::arithmetic_side_effects)]
+        let mut len = HEADER_BYTE_LEN + self.report.byte_len();
         if self.header.version == 5 {
             len += BODY_BYTE_SIZE;
         }
@@ -691,9 +821,11 @@ impl Quote {
         let mut cert_body = self.inner_cert_data();
         let params = match self.inner_cert_type() {
             PCK_ID_ENCRYPTED_PPID_2048 => EncPpidDecoder::<256>::decode(&mut cert_body)
+                .map_err(anyhow::Error::msg)
                 .context("Failed to decode ENCRYPTED_PPID_2048")?
                 .into_params(),
             PCK_ID_ENCRYPTED_PPID_3072 => EncPpidDecoder::<384>::decode(&mut cert_body)
+                .map_err(anyhow::Error::msg)
                 .context("Failed to decode ENCRYPTED_PPID_3072")?
                 .into_params(),
             other => bail!("encrypted_ppid_params() requires cert_type 2 or 3, got {other}"),

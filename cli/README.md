@@ -22,6 +22,9 @@ is hex-encoded rather than raw bytes.
 
 ```bash
 dcap-qvl verify quote.bin
+
+# Require a strict UpToDate policy appraisal
+dcap-qvl verify --strict quote.bin
 ```
 
 Collateral is fetched from Phala's PCCS by default. Point it at another PCCS with

@@ -1,5 +1,8 @@
+use crate::constants::CpuSvn;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use anyhow::{ensure, Context, Result};
 use core::cmp::Ordering;
 use derive_more::Display;
 use serde::{Deserialize, Serialize};
@@ -9,7 +12,7 @@ use borsh::BorshSchema;
 #[cfg(feature = "borsh")]
 use borsh::{BorshDeserialize, BorshSerialize};
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "borsh", derive(BorshSerialize, BorshDeserialize))]
 #[cfg_attr(feature = "borsh_schema", derive(BorshSchema))]
@@ -48,9 +51,31 @@ impl TcbInfo {
         self.tcb_levels
             .sort_by(|a, b| compare_tcb_levels(a, b, is_tdx));
     }
+
+    /// The TDX module identity selected by the module version
+    /// (`tee_tcb_svn[1]`), or `None` if the version is 0.
+    ///
+    /// Errors if the TCB Info has no identity for the version.
+    pub fn tdx_module_identity(
+        &self,
+        tee_tcb_svn: &[u8; 16],
+    ) -> Result<Option<&TdxModuleIdentity>> {
+        let module_version = tee_tcb_svn[1];
+        if module_version == 0 {
+            return Ok(None);
+        }
+        let wanted_id = format!("TDX_{:02X}", module_version);
+        self.tdx_module_identities
+            .iter()
+            .find(|id| id.id.eq_ignore_ascii_case(&wanted_id))
+            .with_context(|| {
+                format!("No TDX module identity with id {wanted_id} found in TCB Info")
+            })
+            .map(Some)
+    }
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "borsh", derive(BorshSerialize, BorshDeserialize))]
 #[cfg_attr(feature = "borsh_schema", derive(BorshSchema))]
@@ -60,6 +85,88 @@ pub struct TcbLevel {
     pub tcb_status: TcbStatus,
     #[serde(rename = "advisoryIDs", default)]
     pub advisory_ids: Vec<String>,
+}
+
+/// A security version number checked by TCB level matching.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SvnComponent {
+    /// SGX TCB component `i` (`CPUSVN[i]`).
+    Sgx(u8),
+    /// TDX TCB component `i` (`TEE_TCB_SVN[i]`).
+    Tdx(u8),
+    /// PCE SVN.
+    PceSvn,
+    /// TDX module ISVSVN (`TEE_TCB_SVN[0]`), judged by a TDX module identity.
+    TdxModuleIsvSvn,
+}
+
+/// A component whose SVN is below what a TCB level requires.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SvnShortfall {
+    pub component: SvnComponent,
+    pub have: u16,
+    pub needs: u16,
+}
+
+fn short(
+    component: SvnComponent,
+    have: impl Into<u16>,
+    needs: impl Into<u16>,
+) -> Option<SvnShortfall> {
+    let (have, needs) = (have.into(), needs.into());
+    (have < needs).then_some(SvnShortfall {
+        component,
+        have,
+        needs,
+    })
+}
+
+impl TcbLevel {
+    /// The components of this level the platform falls short of. The platform
+    /// meets the level if this is empty.
+    ///
+    /// `tee_tcb_svn` is `None` for SGX. For a TD 1.5, both `TEE_TCB_SVN` and
+    /// `TEE_TCB_SVN2` must meet a level. Like Intel QVL, a non-zero module
+    /// version (`tee_tcb_svn[1]`) leaves TDX components 0 and 1 to the TDX
+    /// module identity, see [`TcbInfo::tdx_module_identity`].
+    ///
+    /// Errors if the component counts do not match.
+    pub fn shortfalls(
+        &self,
+        cpu_svn: &CpuSvn,
+        pce_svn: u16,
+        tee_tcb_svn: Option<&[u8; 16]>,
+    ) -> Result<Vec<SvnShortfall>> {
+        let tcb = &self.tcb;
+        ensure!(
+            tcb.sgx_components.len() == cpu_svn.len(),
+            "SGX component count mismatch: expected {}, got {}",
+            cpu_svn.len(),
+            tcb.sgx_components.len()
+        );
+        let mut shortfalls: Vec<_> = (0u8..)
+            .zip(cpu_svn.iter().zip(&tcb.sgx_components))
+            .filter_map(|(i, (&have, needs))| short(SvnComponent::Sgx(i), have, needs.svn))
+            .chain(short(SvnComponent::PceSvn, pce_svn, tcb.pce_svn))
+            .collect();
+
+        if let Some(tee_tcb_svn) = tee_tcb_svn {
+            ensure!(
+                tcb.tdx_components.len() == tee_tcb_svn.len(),
+                "TDX component count mismatch: expected {}, got {}",
+                tee_tcb_svn.len(),
+                tcb.tdx_components.len()
+            );
+            let skip = if tee_tcb_svn[1] > 0 { 2 } else { 0 };
+            shortfalls.extend(
+                (0u8..)
+                    .zip(tee_tcb_svn.iter().zip(&tcb.tdx_components))
+                    .skip(skip)
+                    .filter_map(|(i, (&have, needs))| short(SvnComponent::Tdx(i), have, needs.svn)),
+            );
+        }
+        Ok(shortfalls)
+    }
 }
 
 fn compare_tcb_levels(a: &TcbLevel, b: &TcbLevel, is_tdx: bool) -> Ordering {
@@ -113,7 +220,7 @@ pub struct TdxModule {
     pub attributes_mask: String,
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "borsh", derive(BorshSerialize, BorshDeserialize))]
 #[cfg_attr(feature = "borsh_schema", derive(BorshSchema))]
@@ -125,7 +232,7 @@ pub struct TdxModuleIdentity {
     pub tcb_levels: Vec<TdxModuleTcbLevel>,
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "borsh", derive(BorshSerialize, BorshDeserialize))]
 #[cfg_attr(feature = "borsh_schema", derive(BorshSchema))]
@@ -137,6 +244,17 @@ pub struct TdxModuleTcbLevel {
     pub advisory_ids: Vec<String>,
 }
 
+impl TdxModuleTcbLevel {
+    /// `Some` if the module ISVSVN (`tee_tcb_svn[0]`) is below this level.
+    pub fn shortfall(&self, tee_tcb_svn: &[u8; 16]) -> Option<SvnShortfall> {
+        short(
+            SvnComponent::TdxModuleIsvSvn,
+            tee_tcb_svn[0],
+            self.tcb.isvsvn,
+        )
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "borsh", derive(BorshSerialize, BorshDeserialize))]
@@ -145,9 +263,7 @@ pub struct TdxModuleTcb {
     pub isvsvn: u8,
 }
 
-#[derive(
-    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, Display,
-)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, Display)]
 #[display("{_variant}")]
 #[cfg_attr(feature = "borsh", derive(BorshSerialize, BorshDeserialize))]
 #[cfg_attr(feature = "borsh_schema", derive(BorshSchema))]
@@ -159,34 +275,58 @@ pub enum TcbStatus {
     ConfigurationNeeded,
     SWHardeningNeeded,
     Revoked,
+    /// TD 1.5 only: the TD launched with an out-of-date TCB, but its current
+    /// TCB (after a TD-preserving module update) is not out of date.
+    TDRelaunchAdvised,
+    /// [`TDRelaunchAdvised`](Self::TDRelaunchAdvised) where the launch or
+    /// current TCB also needs platform configuration.
+    TDRelaunchAdvisedConfigurationNeeded,
 }
 
 impl TcbStatus {
-    fn severity(&self) -> u8 {
-        match self {
-            Self::UpToDate => 0,
-            Self::SWHardeningNeeded => 1,
-            Self::ConfigurationNeeded => 2,
-            Self::ConfigurationAndSWHardeningNeeded => 3,
-            Self::OutOfDate => 4,
-            Self::OutOfDateConfigurationNeeded => 5,
-            Self::Revoked => 6,
+    /// Converge a platform status with a QE or TDX module status like Intel
+    /// QVL's `convergeTcbStatuses`: only an `OutOfDate` or `Revoked` component
+    /// affects the platform status.
+    pub(crate) fn converge_with_component(self, component: TcbStatus) -> TcbStatus {
+        use TcbStatus::*;
+        match (component, self) {
+            (Revoked, _) => Revoked,
+            (OutOfDate, UpToDate | SWHardeningNeeded) => OutOfDate,
+            (OutOfDate, ConfigurationNeeded | ConfigurationAndSWHardeningNeeded) => {
+                OutOfDateConfigurationNeeded
+            }
+            _ => self,
         }
     }
 
-    /// Returns true if the TCB status is acceptable to let the caller decide
-    /// whether to accept the quote or not.
-    ///
-    /// Currently, `Revoked` status is considered invalid and will cause the verification to fail.
-    pub(crate) fn is_valid(&self) -> bool {
-        match self {
-            Self::UpToDate => true,
-            Self::SWHardeningNeeded => true,
-            Self::ConfigurationNeeded => true,
-            Self::ConfigurationAndSWHardeningNeeded => true,
-            Self::OutOfDate => true,
-            Self::OutOfDateConfigurationNeeded => true,
-            Self::Revoked => false,
+    /// Combine the launch and current statuses of a TD 1.5 like Intel QVL's
+    /// `checkForRelaunch`.
+    pub(crate) fn check_for_relaunch(self, current: TcbStatus) -> TcbStatus {
+        use TcbStatus::*;
+        let configuration_needed = |status| {
+            matches!(
+                status,
+                ConfigurationNeeded
+                    | OutOfDateConfigurationNeeded
+                    | ConfigurationAndSWHardeningNeeded
+                    | TDRelaunchAdvisedConfigurationNeeded
+            )
+        };
+        match (self, current) {
+            (
+                OutOfDate | OutOfDateConfigurationNeeded,
+                UpToDate
+                | SWHardeningNeeded
+                | ConfigurationNeeded
+                | ConfigurationAndSWHardeningNeeded,
+            ) => {
+                if configuration_needed(self) || configuration_needed(current) {
+                    TDRelaunchAdvisedConfigurationNeeded
+                } else {
+                    TDRelaunchAdvised
+                }
+            }
+            _ => self,
         }
     }
 }
@@ -195,7 +335,7 @@ impl TcbStatus {
 ///
 /// This is the result of matching a TCB level, used by both
 /// platform TCB matching and QE Identity verification.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "borsh", derive(BorshSerialize, BorshDeserialize))]
 #[cfg_attr(feature = "borsh_schema", derive(BorshSchema))]
 pub struct TcbStatusWithAdvisory {
@@ -212,13 +352,9 @@ impl TcbStatusWithAdvisory {
         }
     }
 
-    /// Merge two TCB statuses, taking the worse status and combining advisory IDs
+    /// Merge a platform status with a QE status using Intel QVL convergence rules.
     pub fn merge(self, other: &TcbStatusWithAdvisory) -> Self {
-        let final_status = if other.status.severity() > self.status.severity() {
-            other.status
-        } else {
-            self.status
-        };
+        let final_status = self.status.converge_with_component(other.status);
 
         let mut advisory_ids = self.advisory_ids;
         for id in &other.advisory_ids {
@@ -249,12 +385,71 @@ mod tests {
     }
 
     #[test]
-    fn test_tcb_status_merge_takes_worse() {
+    fn test_tcb_status_merge_out_of_date_component() {
         let a = TcbStatusWithAdvisory::new(UpToDate, vec![]);
         let b = TcbStatusWithAdvisory::new(OutOfDate, vec!["INTEL-SA-00001".into()]);
         let result = a.merge(&b);
         assert_eq!(result.status, OutOfDate);
         assert_eq!(result.advisory_ids, vec!["INTEL-SA-00001"]);
+    }
+
+    #[test]
+    fn qe_out_of_date_converges_configuration_status() {
+        let platform = TcbStatusWithAdvisory::new(TcbStatus::ConfigurationNeeded, vec![]);
+        let qe = TcbStatusWithAdvisory::new(TcbStatus::OutOfDate, vec![]);
+        assert_eq!(
+            platform.merge(&qe).status,
+            TcbStatus::OutOfDateConfigurationNeeded
+        );
+    }
+
+    #[test]
+    fn test_converge_with_component_matches_intel() {
+        for (platform, component, expected) in [
+            (UpToDate, OutOfDate, OutOfDate),
+            (SWHardeningNeeded, OutOfDate, OutOfDate),
+            (
+                ConfigurationAndSWHardeningNeeded,
+                OutOfDate,
+                OutOfDateConfigurationNeeded,
+            ),
+            (
+                OutOfDateConfigurationNeeded,
+                OutOfDate,
+                OutOfDateConfigurationNeeded,
+            ),
+            (ConfigurationNeeded, Revoked, Revoked),
+            // Only OutOfDate and Revoked components affect the platform status.
+            (UpToDate, ConfigurationNeeded, UpToDate),
+            (UpToDate, OutOfDateConfigurationNeeded, UpToDate),
+            (SWHardeningNeeded, UpToDate, SWHardeningNeeded),
+        ] {
+            assert_eq!(platform.converge_with_component(component), expected);
+        }
+    }
+
+    #[test]
+    fn test_check_for_relaunch_matches_intel() {
+        for (launch, current, expected) in [
+            (OutOfDate, UpToDate, TDRelaunchAdvised),
+            (OutOfDate, SWHardeningNeeded, TDRelaunchAdvised),
+            (
+                OutOfDate,
+                ConfigurationNeeded,
+                TDRelaunchAdvisedConfigurationNeeded,
+            ),
+            (
+                OutOfDateConfigurationNeeded,
+                UpToDate,
+                TDRelaunchAdvisedConfigurationNeeded,
+            ),
+            (OutOfDate, OutOfDate, OutOfDate),
+            (OutOfDate, Revoked, OutOfDate),
+            (UpToDate, UpToDate, UpToDate),
+            (ConfigurationNeeded, UpToDate, ConfigurationNeeded),
+        ] {
+            assert_eq!(launch.check_for_relaunch(current), expected);
+        }
     }
 
     #[test]
@@ -304,6 +499,49 @@ mod tests {
             tdx_module: None,
             tdx_module_identities: vec![],
         }
+    }
+
+    #[test]
+    fn shortfalls_name_unmet_components() {
+        use SvnComponent::*;
+        let short = |component, have, needs| SvnShortfall {
+            component,
+            have,
+            needs,
+        };
+        let svns = |prefix: &[u8]| {
+            let mut svn = [0u8; 16];
+            svn.iter_mut().zip(prefix).for_each(|(s, p)| *s = *p);
+            svn
+        };
+        let level = make_tcb_level(&svns(&[2, 2]), 10, &svns(&[3, 1, 4, 4]), UpToDate);
+        let mut tee_tcb_svn = svns(&[2, 0, 4, 3]);
+
+        assert_eq!(
+            level.shortfalls(&svns(&[2, 1]), 9, Some(&tee_tcb_svn)).ok(),
+            Some(vec![
+                short(Sgx(1), 1, 2),
+                short(PceSvn, 9, 10),
+                short(Tdx(0), 2, 3),
+                short(Tdx(1), 0, 1),
+                short(Tdx(3), 3, 4),
+            ])
+        );
+        // A module version leaves TDX components 0 and 1 to the module identity.
+        tee_tcb_svn[1] = 1;
+        assert_eq!(
+            level
+                .shortfalls(&svns(&[2, 2]), 10, Some(&tee_tcb_svn))
+                .ok(),
+            Some(vec![short(Tdx(3), 3, 4)])
+        );
+        assert_eq!(
+            level.shortfalls(&svns(&[2, 2]), 10, None).ok(),
+            Some(vec![])
+        );
+        assert!(make_tcb_level(&[2], 10, &[], UpToDate)
+            .shortfalls(&svns(&[2]), 10, None)
+            .is_err());
     }
 
     #[allow(clippy::expect_used)]

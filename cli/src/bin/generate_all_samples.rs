@@ -2,7 +2,7 @@
 
 /// Comprehensive test sample generator for DCAP quote verification
 /// Generates samples in the correct directory structure with quote.bin, collateral.json, and expected.json
-use anyhow::Result;
+use anyhow::{Context, Result};
 use dcap_qvl::{quote::*, INTEL_QE_VENDOR_ID};
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
@@ -16,11 +16,55 @@ const SAMPLES_DIR: &str = "test_data/samples";
 
 type CollateralModifier = Box<dyn Fn(&mut serde_json::Value) -> Result<()>>;
 
+/// Turns the collateral into TDX TCB Info whose module identity `TDX_01`
+/// expects `mrsigner` and has the given `(isvsvn, tcbStatus)` module TCB levels.
+fn tdx_collateral_with_module(
+    mrsigner: [u8; 48],
+    module_levels: &'static [(u8, &'static str)],
+) -> CollateralModifier {
+    Box::new(move |collateral| {
+        let mut tcb: serde_json::Value =
+            serde_json::from_str(collateral["tcb_info"].as_str().context("tcb_info")?)?;
+        tcb["version"] = json!(3);
+        tcb["id"] = json!("TDX");
+        for level in tcb["tcbLevels"].as_array_mut().context("tcbLevels")? {
+            // Above the quote's module ISVSVN (1): with a non-zero module version
+            // the module SVNs are appraised by the module identity only.
+            level["tcb"]["tdxtcbcomponents"] = make_tcb_components(&[2]);
+        }
+        tcb["tdxModule"] = json!({
+            "mrsigner": hex::encode([0x02u8; 48]),
+            "attributes": hex::encode([0u8; 8]),
+            "attributesMask": hex::encode([0u8; 8]),
+        });
+        tcb["tdxModuleIdentities"] = json!([{
+            "id": "TDX_01",
+            "mrsigner": hex::encode(mrsigner),
+            "attributes": hex::encode([0u8; 8]),
+            "attributesMask": hex::encode([0u8; 8]),
+            "tcbLevels": module_levels.iter().map(|(isvsvn, status)| json!({
+                "tcb": { "isvsvn": isvsvn },
+                "tcbDate": tcb["issueDate"].clone(),
+                "tcbStatus": status,
+                "advisoryIDs": [],
+            })).collect::<Vec<_>>(),
+        }]);
+        let new_tcb_info = serde_json::to_string(&tcb)?;
+        let key_pair = load_private_key(&format!("{}/tcb_signing.pkcs8.key", CERT_DIR))?;
+        let tcb_signature = sign_data(&key_pair, new_tcb_info.as_bytes())?;
+        collateral["tcb_info"] = json!(new_tcb_info);
+        collateral["tcb_info_signature"] = json!(hex::encode(tcb_signature));
+        update_qe_identity(collateral, "TD_QE", 2)
+    })
+}
+
 struct TestSample {
     name: String,
     description: String,
     should_succeed: bool,
     expected_error: Option<String>,
+    /// Status a successful verification must report, if checked
+    expected_status: Option<&'static str>,
     quote_generator: Box<dyn Fn() -> Result<Vec<u8>>>,
     collateral_modifier: Option<CollateralModifier>,
 }
@@ -241,8 +285,32 @@ fn generate_base_quote(version: u16, key_type: u16, debug: bool) -> Result<Vec<u
 }
 
 fn generate_tdx_quote_v4() -> Result<Vec<u8>> {
-    let header = create_sgx_header(4, 2, 0x00000081); // TEE_TYPE_TDX = 0x81
-    let report = create_tdx_report();
+    generate_tdx_quote(4, Report::TD10(create_tdx_report()))
+}
+
+/// A v4 TDX quote with the given TD attribute bits set on top of SEPT_VE_DISABLE.
+fn generate_tdx_quote_with_td_attributes(bits: &[u32]) -> Result<Vec<u8>> {
+    let mut report = create_tdx_report();
+    let mut attributes = u64::from_le_bytes(report.td_attributes);
+    for bit in bits {
+        attributes |= 1 << bit;
+    }
+    report.td_attributes = attributes.to_le_bytes();
+    generate_tdx_quote(4, Report::TD10(report))
+}
+
+/// A v5 TD 1.5 quote whose current TCB (TEE_TCB_SVN2) is `tee_tcb_svn2`.
+fn generate_tdx_quote_v5(tee_tcb_svn2: [u8; 16]) -> Result<Vec<u8>> {
+    let report = TDReport15 {
+        base: create_tdx_report(),
+        tee_tcb_svn2,
+        mr_service_td: [0u8; 48],
+    };
+    generate_tdx_quote(5, Report::TD15(report))
+}
+
+fn generate_tdx_quote(version: u16, report: Report) -> Result<Vec<u8>> {
+    let header = create_sgx_header(version, 2, 0x00000081); // TEE_TYPE_TDX = 0x81
 
     // Load PCK certificate chain
     let pck_cert = fs::read_to_string(format!("{}/pck.pem", CERT_DIR))
@@ -282,11 +350,6 @@ fn generate_tdx_quote_v4() -> Result<Vec<u8>> {
     // Sign QE report with PCK key
     let qe_report_signature = sign_data(&pck_key_pair, &qe_report)?;
 
-    // Sign the quote with attestation key (header + report)
-    let mut signed_data = header.encode();
-    signed_data.extend_from_slice(&report.encode());
-    let ecdsa_signature = sign_data(&attestation_key_pair, &signed_data)?;
-
     // Create auth data v4 with nested structure
     let qe_report_data = QEReportCertificationData {
         qe_report,
@@ -298,22 +361,28 @@ fn generate_tdx_quote_v4() -> Result<Vec<u8>> {
         },
     };
 
-    let auth_data = AuthData::V4(AuthDataV4 {
-        ecdsa_signature,
-        ecdsa_attestation_key,
-        certification_data: CertificationData {
-            cert_type: 5,
-            body: Data::<u32>::new(vec![]), // Empty for v4
-        },
-        qe_report_data,
-    });
-
-    let quote = Quote {
+    let mut quote = Quote {
         header,
-        report: Report::TD10(report),
-        auth_data,
+        report,
+        auth_data: AuthData::V4(AuthDataV4 {
+            ecdsa_signature: [0u8; 64],
+            ecdsa_attestation_key,
+            certification_data: CertificationData {
+                cert_type: 5,
+                body: Data::<u32>::new(vec![]), // Empty for v4
+            },
+            qe_report_data,
+        }),
     };
 
+    // Sign the quote with attestation key (header + body)
+    let signature = sign_data(
+        &attestation_key_pair,
+        &quote.encode()[..quote.signed_length()],
+    )?;
+    if let AuthData::V4(auth_data) = &mut quote.auth_data {
+        auth_data.ecdsa_signature = signature;
+    }
     Ok(quote.encode())
 }
 
@@ -486,6 +555,15 @@ fn generate_base_collateral() -> Result<serde_json::Value> {
         fs::read_to_string(format!("{}/tcb_chain.pem", CERT_DIR)).unwrap_or_else(|_| {
             String::from("-----BEGIN CERTIFICATE-----\nDUMMY\n-----END CERTIFICATE-----\n")
         });
+    // The PCK CRL is signed by the TCB Signing CA, not by the end-entity
+    // TCB signer used for TCB Info and QE Identity signatures.
+    let pck_crl_issuer_chain = ["tcb_signing_ca.pem", "root_ca.pem"]
+        .into_iter()
+        .map(|name| fs::read_to_string(format!("{}/{}", CERT_DIR, name)))
+        .collect::<Result<String, _>>()
+        .unwrap_or_else(|_| {
+            String::from("-----BEGIN CERTIFICATE-----\nDUMMY\n-----END CERTIFICATE-----\n")
+        });
 
     // Load CRLs
     let root_crl = fs::read(format!("{}/root_ca.crl.der", CERT_DIR))
@@ -551,7 +629,7 @@ fn generate_base_collateral() -> Result<serde_json::Value> {
     let qe_identity_signature = sign_data(&key_pair, qe_identity_json.as_bytes())?;
 
     Ok(json!({
-        "pck_crl_issuer_chain": tcb_chain,
+        "pck_crl_issuer_chain": pck_crl_issuer_chain,
         "root_ca_crl": hex::encode(&root_crl),
         "pck_crl": hex::encode(&pck_crl),
         "tcb_info_issuer_chain": tcb_chain.clone(),
@@ -607,7 +685,8 @@ fn write_sample(sample: &TestSample) -> Result<()> {
     let expected = json!({
         "should_succeed": sample.should_succeed,
         "description": sample.description,
-        "expected_error": sample.expected_error.as_deref().unwrap_or("")
+        "expected_error": sample.expected_error.as_deref().unwrap_or(""),
+        "expected_status": sample.expected_status.unwrap_or("")
     });
     fs::write(
         dir.join("expected.json"),
@@ -642,6 +721,7 @@ fn main() -> Result<()> {
         description: "Valid SGX quote v3".to_string(),
         should_succeed: true,
         expected_error: None,
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: None,
     });
@@ -651,6 +731,7 @@ fn main() -> Result<()> {
         description: "Invalid SGX quote v4 (v4/v5 are TDX only)".to_string(),
         should_succeed: false,
         expected_error: Some("SGX TEE quote must have version 3".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(4, 2, false)),
         collateral_modifier: None,
     });
@@ -660,65 +741,9 @@ fn main() -> Result<()> {
         description: "Valid TDX quote v4".to_string(),
         should_succeed: true,
         expected_error: None,
+        expected_status: None,
         quote_generator: Box::new(generate_tdx_quote_v4),
-        collateral_modifier: Some(Box::new(|collateral| {
-            // TDX requires TCB info version 3 with id="TDX" and tdxtcbcomponents in main tcbLevels
-            if let Some(tcb_str) = collateral["tcb_info"].as_str() {
-                if let Ok(mut tcb) = serde_json::from_str::<serde_json::Value>(tcb_str) {
-                    tcb["version"] = json!(3);
-                    tcb["id"] = json!("TDX");
-
-                    // Add tdxtcbcomponents to the main TCB levels
-                    if let Some(tcb_levels) = tcb["tcbLevels"].as_array_mut() {
-                        for level in tcb_levels.iter_mut() {
-                            if let Some(tcb_obj) = level["tcb"].as_object_mut() {
-                                tcb_obj.insert(
-                                    "tdxtcbcomponents".to_string(),
-                                    make_tcb_components(&[]),
-                                );
-                            }
-                        }
-                    }
-
-                    // Add minimal TDX Module and Module Identities so that
-                    // TDX Module Identity verification can run for this sample.
-                    // For the purposes of the test suite we keep the fields
-                    // internally consistent with the generated quote but do not
-                    // try to model real-world module versions.
-                    tcb["tdxModule"] = json!({
-                        // Match create_tdx_report(): mr_signer_seam is 0x02 repeated.
-                        "mrsigner": hex::encode([0x02u8; 48]),
-                        "attributes": hex::encode([0u8; 8]),
-                        "attributesMask": hex::encode([0u8; 8]),
-                    });
-                    // A single identity whose TCB levels accept ISVSVN=1 (tee_tcb_svn[0])
-                    tcb["tdxModuleIdentities"] = json!([{
-                        "id": "TDX_01",
-                        "mrsigner": hex::encode([0x02u8; 48]),
-                        "attributes": hex::encode([0u8; 8]),
-                        "attributesMask": hex::encode([0u8; 8]),
-                        "tcbLevels": [{
-                            "tcb": { "isvsvn": 1 },
-                            "tcbDate": tcb["issueDate"].clone(),
-                            "tcbStatus": "UpToDate",
-                            "advisoryIDs": [],
-                        }],
-                    }]);
-
-                    let new_tcb_info = serde_json::to_string(&tcb)?;
-
-                    // Re-sign the modified TCB info
-                    let key_path = &format!("{}/tcb_signing.pkcs8.key", CERT_DIR);
-                    let key_pair = load_private_key(key_path)?;
-                    let tcb_signature = sign_data(&key_pair, new_tcb_info.as_bytes())?;
-
-                    collateral["tcb_info"] = json!(new_tcb_info);
-                    collateral["tcb_info_signature"] = json!(hex::encode(tcb_signature));
-                }
-            }
-            update_qe_identity(collateral, "TD_QE", 2)?;
-            Ok(())
-        })),
+        collateral_modifier: Some(tdx_collateral_with_module([0x02; 48], &[(1, "UpToDate")])),
     });
 
     samples.push(TestSample {
@@ -727,6 +752,7 @@ fn main() -> Result<()> {
         should_succeed: false,
         // Quote v5 with v3 auth data causes auth data version mismatch
         expected_error: Some("Verification failed".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(5, 2, false)),
         collateral_modifier: None,
     });
@@ -739,6 +765,7 @@ fn main() -> Result<()> {
         description: "TDX quote with missing tdxtcbcomponents in TCB info".to_string(),
         should_succeed: false,
         expected_error: Some("TDX component count mismatch".to_string()),
+        expected_status: None,
         quote_generator: Box::new(generate_tdx_quote_v4),
         collateral_modifier: Some(Box::new(|collateral| {
             // TDX TCB info without tdxtcbcomponents
@@ -769,6 +796,7 @@ fn main() -> Result<()> {
         expected_error: Some(
             "Unsupported QE Identity id/version for the quote TEE type".to_string(),
         ),
+        expected_status: None,
         quote_generator: Box::new(generate_tdx_quote_v4),
         collateral_modifier: Some(Box::new(|collateral| {
             // Ensure TDX TCB info has TDX components and module identity
@@ -819,10 +847,91 @@ fn main() -> Result<()> {
     });
 
     samples.push(TestSample {
+        name: "tdx_module_mrsigner_mismatch".to_string(),
+        description: "TDX quote whose MRSIGNERSEAM differs from the module identity".to_string(),
+        should_succeed: false,
+        expected_error: Some("TDX module MRSIGNER mismatch".to_string()),
+        expected_status: None,
+        quote_generator: Box::new(generate_tdx_quote_v4),
+        collateral_modifier: Some(tdx_collateral_with_module([0x03; 48], &[(1, "UpToDate")])),
+    });
+
+    samples.push(TestSample {
+        name: "tdx_module_isvsvn_too_low".to_string(),
+        description: "TDX quote whose module ISVSVN is below every module TCB level".to_string(),
+        should_succeed: false,
+        expected_error: Some("is below minimum required from TDX module TCB levels".to_string()),
+        expected_status: None,
+        quote_generator: Box::new(generate_tdx_quote_v4),
+        collateral_modifier: Some(tdx_collateral_with_module([0x02; 48], &[(2, "UpToDate")])),
+    });
+
+    samples.push(TestSample {
+        name: "valid_tdx_v5_td15".to_string(),
+        description: "Valid TDX quote v5 with a TD 1.5 report".to_string(),
+        should_succeed: true,
+        expected_error: None,
+        expected_status: None,
+        quote_generator: Box::new(|| generate_tdx_quote_v5([1; 16])),
+        collateral_modifier: Some(tdx_collateral_with_module([0x02; 48], &[(1, "UpToDate")])),
+    });
+
+    samples.push(TestSample {
+        name: "tdx_td15_svn2_unappraisable".to_string(),
+        description: "TD 1.5 quote whose current module ISVSVN (TEE_TCB_SVN2) is below every module TCB level".to_string(),
+        should_succeed: false,
+        expected_error: Some("Failed to evaluate the current TDX TCB (TEE_TCB_SVN2)".to_string()),
+        expected_status: None,
+        quote_generator: Box::new(|| {
+            let mut tee_tcb_svn2 = [1; 16];
+            tee_tcb_svn2[0] = 0;
+            generate_tdx_quote_v5(tee_tcb_svn2)
+        }),
+        collateral_modifier: Some(tdx_collateral_with_module([0x02; 48], &[(1, "UpToDate")])),
+    });
+
+    // Launched with module ISVSVN 1 (OutOfDate), currently running ISVSVN 2 (UpToDate).
+    samples.push(TestSample {
+        name: "tdx_td15_relaunch_advised".to_string(),
+        description: "TD 1.5 quote launched with an out-of-date module that was updated in place"
+            .to_string(),
+        should_succeed: true,
+        expected_error: None,
+        expected_status: Some("TDRelaunchAdvised"),
+        quote_generator: Box::new(|| {
+            let mut tee_tcb_svn2 = [1; 16];
+            tee_tcb_svn2[0] = 2;
+            generate_tdx_quote_v5(tee_tcb_svn2)
+        }),
+        collateral_modifier: Some(tdx_collateral_with_module(
+            [0x02; 48],
+            &[(2, "UpToDate"), (1, "OutOfDate")],
+        )),
+    });
+
+    samples.push(TestSample {
+        name: "tdx_td15_current_revoked".to_string(),
+        description: "TD 1.5 quote whose current module ISVSVN is revoked".to_string(),
+        should_succeed: false,
+        expected_error: Some("TCB status is invalid: Revoked".to_string()),
+        expected_status: None,
+        quote_generator: Box::new(|| {
+            let mut tee_tcb_svn2 = [1; 16];
+            tee_tcb_svn2[0] = 2;
+            generate_tdx_quote_v5(tee_tcb_svn2)
+        }),
+        collateral_modifier: Some(tdx_collateral_with_module(
+            [0x02; 48],
+            &[(2, "Revoked"), (1, "UpToDate")],
+        )),
+    });
+
+    samples.push(TestSample {
         name: "tdx_debug_enabled".to_string(),
         description: "TDX quote with debug mode enabled".to_string(),
         should_succeed: false,
         expected_error: Some("Debug mode is enabled".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| {
             // Generate TDX quote with debug bit set
             let header = create_sgx_header(4, 2, 0x00000081);
@@ -944,6 +1053,7 @@ fn main() -> Result<()> {
         description: "TDX quote without SEPT_VE_DISABLE bit".to_string(),
         should_succeed: false,
         expected_error: Some("SEPT_VE_DISABLE is not enabled".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| {
             let header = create_sgx_header(4, 2, 0x00000081);
             let mut report = create_tdx_report();
@@ -1045,15 +1155,44 @@ fn main() -> Result<()> {
     });
 
     samples.push(TestSample {
+        name: "valid_tdx_v4_tdx15_attributes".to_string(),
+        description: "TDX quote with every TDX 1.5 TD attribute accepted by default".to_string(),
+        should_succeed: true,
+        expected_error: None,
+        expected_status: None,
+        quote_generator: Box::new(|| {
+            generate_tdx_quote_with_td_attributes(&[16, 18, 19, 20, 21, 22, 27, 30, 31, 62])
+        }),
+        collateral_modifier: Some(tdx_collateral_with_module([0x02; 48], &[(1, "UpToDate")])),
+    });
+
+    for (name, bit, error) in [
+        ("tdx_profiling_enabled", 5, "TD profiling is enabled"),
+        ("tdx_migratable", 29, "TD migration is enabled"),
+        ("tdx_servtd_ext_enabled", 17, "SERVTD_EXT is enabled"),
+    ] {
+        samples.push(TestSample {
+            name: name.to_string(),
+            description: format!("TDX quote with TD attribute bit {bit} set"),
+            should_succeed: false,
+            expected_error: Some(error.to_string()),
+            expected_status: None,
+            quote_generator: Box::new(move || generate_tdx_quote_with_td_attributes(&[bit])),
+            collateral_modifier: Some(tdx_collateral_with_module([0x02; 48], &[(1, "UpToDate")])),
+        });
+    }
+
+    samples.push(TestSample {
         name: "tdx_reserved_bits_set".to_string(),
         description: "TDX quote with reserved bits set in TD attributes".to_string(),
         should_succeed: false,
         expected_error: Some("Reserved bits in TD attributes are set".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| {
             let header = create_sgx_header(4, 2, 0x00000081);
             let mut report = create_tdx_report();
-            // Set reserved bit 29 (byte 3, bit 5)
-            report.td_attributes[3] |= 0x20; // Reserved bit 29
+            // Set RESERVED_N bit 23 (byte 2, bit 7).
+            report.td_attributes[2] |= 0x80;
 
             let pck_cert = fs::read_to_string(format!("{}/pck.pem", CERT_DIR))?;
             let root_cert = fs::read_to_string(format!("{}/root_ca.pem", CERT_DIR))?;
@@ -1153,6 +1292,7 @@ fn main() -> Result<()> {
         description: "TDX quote with PKS (Protection Keys) enabled".to_string(),
         should_succeed: true,
         expected_error: None,
+        expected_status: None,
         quote_generator: Box::new(|| {
             let header = create_sgx_header(4, 2, 0x00000081);
             let mut report = create_tdx_report();
@@ -1259,6 +1399,7 @@ fn main() -> Result<()> {
         description: "TDX quote with KL (Key Locker) enabled".to_string(),
         should_succeed: true,
         expected_error: None,
+        expected_status: None,
         quote_generator: Box::new(|| {
             let header = create_sgx_header(4, 2, 0x00000081);
             let mut report = create_tdx_report();
@@ -1368,6 +1509,7 @@ fn main() -> Result<()> {
         description: "SGX v3 in debug mode".to_string(),
         should_succeed: false,
         expected_error: Some("Debug mode is enabled".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, true)),
         collateral_modifier: None,
     });
@@ -1380,6 +1522,7 @@ fn main() -> Result<()> {
         should_succeed: false,
         // Invalid binary data causes buffer underflow
         expected_error: Some("Failed to decode quote".to_string()),
+        expected_status: None,
         quote_generator: Box::new(generate_invalid_quote),
         collateral_modifier: None,
     });
@@ -1390,6 +1533,7 @@ fn main() -> Result<()> {
         should_succeed: false,
         // Truncated data causes buffer underflow
         expected_error: Some("Not enough data to fill buffer".to_string()),
+        expected_status: None,
         quote_generator: Box::new(generate_truncated_quote),
         collateral_modifier: None,
     });
@@ -1404,6 +1548,7 @@ fn main() -> Result<()> {
             should_succeed: false,
             // Use the root cause error message (from Caused by chain)
             expected_error: Some("Unsupported quote version".to_string()),
+            expected_status: None,
             quote_generator: Box::new(move || generate_base_quote(version, 2, false)),
             collateral_modifier: None,
         });
@@ -1417,6 +1562,7 @@ fn main() -> Result<()> {
             description: format!("Unsupported key type {}", key_type),
             should_succeed: false,
             expected_error: Some("Unsupported DCAP attestation key type".to_string()),
+            expected_status: None,
             quote_generator: Box::new(move || generate_base_quote(3, key_type, false)),
             collateral_modifier: None,
         });
@@ -1429,6 +1575,7 @@ fn main() -> Result<()> {
         description: "Expired TCB info".to_string(),
         should_succeed: false,
         expected_error: Some("TCBInfo expired".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             let tcb_info = json!({
@@ -1452,6 +1599,7 @@ fn main() -> Result<()> {
         description: "TCB info issue date in the future".to_string(),
         should_succeed: false,
         expected_error: Some("TCBInfo issue date is in the future".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             if let Some(tcb_str) = collateral["tcb_info"].as_str() {
@@ -1475,6 +1623,7 @@ fn main() -> Result<()> {
         description: "SGX quote with non-SGX TCB info".to_string(),
         should_succeed: false,
         expected_error: Some("SGX quote with non-SGX TCB info in the collateral".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             if let Some(tcb_str) = collateral["tcb_info"].as_str() {
@@ -1498,6 +1647,7 @@ fn main() -> Result<()> {
         description: "Invalid TCB JSON format".to_string(),
         should_succeed: false,
         expected_error: Some("Failed to decode TcbInfo".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             collateral["tcb_info"] = json!("INVALID JSON");
@@ -1511,6 +1661,7 @@ fn main() -> Result<()> {
         description: "SGX quote with component SVN mismatch (1,3,2 vs required 1,2,3)".to_string(),
         should_succeed: false,
         expected_error: Some("No matching TCB level found".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             // Set TCB info to require higher SVN values than the quote provides
@@ -1546,6 +1697,7 @@ fn main() -> Result<()> {
         description: "TDX quote with component SVN mismatch (1,3,2 vs required 1,2,3)".to_string(),
         should_succeed: false,
         expected_error: Some("No matching TCB level found".to_string()),
+        expected_status: None,
         quote_generator: Box::new(generate_tdx_quote_v4),
         collateral_modifier: Some(Box::new(|collateral| {
             // Set TCB info to require higher TDX component SVN values
@@ -1586,6 +1738,7 @@ fn main() -> Result<()> {
         description: "Quote with all component SVN values higher than required (all zeros pass when required is all zeros)".to_string(),
         should_succeed: true,
         expected_error: None,
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             // Set TCB info to require all zeros - quote has all zeros so should pass
@@ -1620,6 +1773,7 @@ fn main() -> Result<()> {
         description: "TCB certificate chain too short".to_string(),
         should_succeed: false,
         expected_error: Some("Certificate chain is too short for TCB Info".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             collateral["tcb_info_issuer_chain"] = json!("\n");
@@ -1632,6 +1786,7 @@ fn main() -> Result<()> {
         description: "Invalid certificate format in TCB chain".to_string(),
         should_succeed: false,
         expected_error: Some("Certificate chain is too short for TCB Info".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             // Use malformed certificate data (missing proper PEM headers/footers)
@@ -1648,6 +1803,7 @@ fn main() -> Result<()> {
         description: "Invalid TCB info signature".to_string(),
         should_succeed: false,
         expected_error: Some("Signature is invalid for tcb_info".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             collateral["tcb_info_signature"] = json!("00".repeat(64));
@@ -1662,6 +1818,7 @@ fn main() -> Result<()> {
         description: "FMSPC mismatch between quote and TCB".to_string(),
         should_succeed: false,
         expected_error: Some("Fmspc mismatch".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             if let Some(tcb_str) = collateral["tcb_info"].as_str() {
@@ -1689,6 +1846,7 @@ fn main() -> Result<()> {
         description: "QE report hash mismatch".to_string(),
         should_succeed: false,
         expected_error: Some("QE report hash mismatch".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| {
             // Generate quote with wrong QE report hash
             let header = create_sgx_header(3, 2, 0);
@@ -1751,6 +1909,7 @@ fn main() -> Result<()> {
         description: "Invalid QE report signature".to_string(),
         should_succeed: false,
         expected_error: Some("Signature is invalid for qe_report in quote".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| {
             // Generate quote with invalid QE report signature (all zeros)
             let header = create_sgx_header(3, 2, 0);
@@ -1815,6 +1974,7 @@ fn main() -> Result<()> {
         description: "Invalid ISV enclave report signature".to_string(),
         should_succeed: false,
         expected_error: Some("ISV enclave report signature is invalid".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| {
             // Generate quote with invalid quote signature (all zeros)
             let header = create_sgx_header(3, 2, 0);
@@ -1882,6 +2042,7 @@ fn main() -> Result<()> {
         description: "Expired QE Identity".to_string(),
         should_succeed: false,
         expected_error: Some("QE Identity expired".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             // Create QE Identity with expired nextUpdate
@@ -1922,6 +2083,7 @@ fn main() -> Result<()> {
         description: "QE Identity issue date in the future".to_string(),
         should_succeed: false,
         expected_error: Some("QE Identity issue date is in the future".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             let qe_identity = json!({
@@ -1960,6 +2122,7 @@ fn main() -> Result<()> {
         description: "Invalid QE Identity JSON format".to_string(),
         should_succeed: false,
         expected_error: Some("Failed to decode QeIdentity".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             collateral["qe_identity"] = json!("not valid json {{{");
@@ -1972,6 +2135,7 @@ fn main() -> Result<()> {
         description: "QE Identity certificate chain too short".to_string(),
         should_succeed: false,
         expected_error: Some("Certificate chain is too short for QE Identity".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             collateral["qe_identity_issuer_chain"] = json!("\n");
@@ -1984,6 +2148,7 @@ fn main() -> Result<()> {
         description: "Invalid QE Identity signature".to_string(),
         should_succeed: false,
         expected_error: Some("Signature is invalid for qe_identity".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             collateral["qe_identity_signature"] = json!("00".repeat(64));
@@ -1996,6 +2161,7 @@ fn main() -> Result<()> {
         description: "QE MRSIGNER mismatch".to_string(),
         should_succeed: false,
         expected_error: Some("QE MRSIGNER mismatch".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             // Create QE Identity with different MRSIGNER
@@ -2035,6 +2201,7 @@ fn main() -> Result<()> {
         description: "QE ISVPRODID mismatch".to_string(),
         should_succeed: false,
         expected_error: Some("QE ISVPRODID mismatch".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             // Create QE Identity with different ISVPRODID
@@ -2074,6 +2241,7 @@ fn main() -> Result<()> {
         description: "QE MISCSELECT mismatch".to_string(),
         should_succeed: false,
         expected_error: Some("QE MISCSELECT mismatch".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             // Create QE Identity with different MISCSELECT (with full mask, so it must match exactly)
@@ -2113,6 +2281,7 @@ fn main() -> Result<()> {
         description: "QE ATTRIBUTES mismatch".to_string(),
         should_succeed: false,
         expected_error: Some("QE ATTRIBUTES mismatch".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             // Create QE Identity with different ATTRIBUTES (with full mask, so it must match exactly)
@@ -2152,6 +2321,7 @@ fn main() -> Result<()> {
         description: "Quote with debug flag set in QE report should be rejected".to_string(),
         should_succeed: false,
         expected_error: Some("Debug mode is enabled".to_string()),
+        expected_status: None,
         quote_generator: Box::new(generate_quote_with_debug_qe),
         collateral_modifier: Some(Box::new(|collateral| {
             // Create QE Identity that requires debug bit to be 0 (production mode)
@@ -2195,6 +2365,7 @@ fn main() -> Result<()> {
         description: "Quote with no matching TCB level (empty tcbLevels array)".to_string(),
         should_succeed: false,
         expected_error: Some("No matching TCB level found".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             // Use empty tcbLevels array - no matching level will be found
@@ -2220,6 +2391,7 @@ fn main() -> Result<()> {
         description: "Quote with Revoked platform TCB status".to_string(),
         should_succeed: false,
         expected_error: Some("TCB status is invalid: Revoked".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             // Set platform TCB status to Revoked
@@ -2249,6 +2421,7 @@ fn main() -> Result<()> {
         description: "Quote with Revoked QE TCB status".to_string(),
         should_succeed: false,
         expected_error: Some("TCB status is invalid: Revoked".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             // Set QE TCB status to Revoked
@@ -2281,6 +2454,7 @@ fn main() -> Result<()> {
         description: "cert_type 5 quote with pck_certificate_chain in collateral".to_string(),
         should_succeed: true,
         expected_error: None,
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             // Add pck_certificate_chain to collateral
@@ -2297,6 +2471,7 @@ fn main() -> Result<()> {
         description: "cert_type 3 (encrypted PPID) quote with pck_certificate_chain in collateral - offline verification support".to_string(),
         should_succeed: true,  // Should succeed: collateral provides PCK cert for offline verification
         expected_error: None,
+        expected_status: None,
         quote_generator: Box::new(generate_cert_type_3_quote),
         collateral_modifier: Some(Box::new(|collateral| {
             // Add pck_certificate_chain to collateral (required for cert_type 3 offline verification)
@@ -2313,6 +2488,7 @@ fn main() -> Result<()> {
         description: "cert_type 3 quote without pck_certificate_chain (should fail)".to_string(),
         should_succeed: false,
         expected_error: Some("Unsupported DCAP PCK cert format".to_string()),
+        expected_status: None,
         quote_generator: Box::new(generate_cert_type_3_quote),
         collateral_modifier: None, // No pck_certificate_chain
     });
@@ -2324,6 +2500,7 @@ fn main() -> Result<()> {
         description: "TCB Info chain uses CA cert as signing cert (CaUsedAsEndEntity)".to_string(),
         should_succeed: false,
         expected_error: Some("CaUsedAsEndEntity".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             // Use the CA-only chain which has CA:TRUE as the first cert
@@ -2353,6 +2530,7 @@ fn main() -> Result<()> {
             .to_string(),
         should_succeed: false,
         expected_error: Some("CaUsedAsEndEntity".to_string()),
+        expected_status: None,
         quote_generator: Box::new(|| generate_base_quote(3, 2, false)),
         collateral_modifier: Some(Box::new(|collateral| {
             // Use the CA-only chain for QE Identity which has CA:TRUE as the first cert

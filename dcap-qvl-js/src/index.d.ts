@@ -129,15 +129,34 @@ export class TDReport15 {
   static decode(reader: BinaryReader): TDReport15;
 }
 
-export class Report {
-  type: 'sgx' | 'td10' | 'td15';
-  data: EnclaveReport | TDReport10 | TDReport15;
+/** TD report for TDX 1.5ex (quote v5 body type 4). */
+export class TDReport15Ex {
+  base: TDReport15;
+  vmid: number;
+  tdId: Uint8Array;
+  devInfo: Uint8Array;
+  initServiceTdHash: Uint8Array;
+  initServiceTdAttributes: Uint8Array;
+  initCpuSvn: Uint8Array;
+  initTeeTcbSvn: Uint8Array;
+  initTeeFmspc: Uint8Array;
+  curServiceTdHash: Uint8Array;
+  curServiceTdAttributes: Uint8Array;
 
-  constructor(type: 'sgx' | 'td10' | 'td15', data: EnclaveReport | TDReport10 | TDReport15);
+  constructor(base: TDReport15, data: Omit<TDReport15Ex, 'base'>);
+  static decode(reader: BinaryReader): TDReport15Ex;
+}
+
+export class Report {
+  type: 'sgx' | 'td10' | 'td15' | 'td15ex';
+  data: EnclaveReport | TDReport10 | TDReport15 | TDReport15Ex;
+
+  constructor(type: 'sgx' | 'td10' | 'td15' | 'td15ex', data: EnclaveReport | TDReport10 | TDReport15 | TDReport15Ex);
 
   isSgx(): boolean;
   asTd10(): TDReport10 | null;
   asTd15(): TDReport15 | null;
+  asTd15Ex(): TDReport15Ex | null;
   asSgx(): EnclaveReport | null;
 }
 
@@ -248,6 +267,8 @@ export type TcbStatus =
   | 'OutOfDate'
   | 'OutOfDateConfigurationNeeded'
   | 'Revoked'
+  | 'TDRelaunchAdvised'
+  | 'TDRelaunchAdvisedConfigurationNeeded'
   | 'Unknown';
 
 export class VerifiedReport {
@@ -281,7 +302,10 @@ export class QuoteVerifier {
   allowDebug(allow: boolean): QuoteVerifier;
 
   /**
-   * Allow non-zero `mr_service_td` in TDX 1.5 quotes (opt-in). Default false.
+   * Allow a TDX 1.5 TD bound to service TDs: a non-zero `mrServiceTd` or the
+   * SERVTD_EXT attribute. Default false. For a TD 1.5ex quote with SERVTD_EXT,
+   * `mrServiceTd` is the service TD hash at TD creation; check
+   * `curServiceTdHash` for the currently bound service TDs.
    */
   allowServiceTd(allow: boolean): QuoteVerifier;
 
@@ -397,6 +421,22 @@ export interface TcbLevel {
   advisoryIDs: string[];
 }
 
+export interface TdxModule {
+  mrsigner: string;
+  attributes: string;
+  attributesMask: string;
+}
+
+export interface TdxModuleIdentity extends TdxModule {
+  id: string;
+  tcbLevels: {
+    tcb: { isvsvn: number };
+    tcbDate: string;
+    tcbStatus: TcbStatus;
+    advisoryIDs?: string[];
+  }[];
+}
+
 export class TcbInfo {
   version: number;
   issueDate: string;
@@ -407,6 +447,8 @@ export class TcbInfo {
   tcbEvaluationDataNumber: number;
   tcbLevels: TcbLevel[];
   id?: string;
+  tdxModule: TdxModule | null;
+  tdxModuleIdentities: TdxModuleIdentity[];
 
   constructor(data: {
     version: number;
@@ -436,6 +478,13 @@ export const utils: {
     crls: Buffer[],
     rootCaDer: Buffer
   ): void;
+  validateCollateralCrls(
+    rootCaDer: Buffer,
+    pckCrlIssuerChain: string,
+    rootCaCrl: Buffer,
+    pckCrl: Buffer,
+    nowSecs: number
+  ): Buffer[];
   encodeAsDer(signature: Buffer): Buffer;
   derToPem(der: Buffer, label: string): string;
   getIntelExtension(cert: Buffer): any;
@@ -459,11 +508,13 @@ export const constants: {
   ENCLAVE_REPORT_BYTE_LEN: number;
   TD_REPORT10_BYTE_LEN: number;
   TD_REPORT15_BYTE_LEN: number;
+  TD_REPORT15_EX_BYTE_LEN: number;
   TEE_TYPE_SGX: number;
   TEE_TYPE_TDX: number;
   BODY_SGX_ENCLAVE_REPORT_TYPE: number;
   BODY_TD_REPORT10_TYPE: number;
   BODY_TD_REPORT15_TYPE: number;
+  BODY_TD_REPORT15_EX_TYPE: number;
   ECDSA_SIGNATURE_BYTE_LEN: number;
   ECDSA_PUBKEY_BYTE_LEN: number;
   QE_REPORT_SIG_BYTE_LEN: number;

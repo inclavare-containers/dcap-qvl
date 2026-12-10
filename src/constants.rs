@@ -1,9 +1,14 @@
 #![allow(dead_code)]
 
+/// MR_SIGNER measurement (32 bytes)
 pub type MrSigner = [u8; 32];
+/// MR_ENCLAVE measurement (32 bytes)
 pub type MrEnclave = [u8; 32];
+/// FMSPC - Firmware Security Version & Package Configuration (6 bytes)
 pub type Fmspc = [u8; 6];
+/// CPU SVN - Security Version Number for CPU microcode (16 bytes)
 pub type CpuSvn = [u8; 16];
+/// SVN - Security Version Number (16-bit)
 pub type Svn = u16;
 
 pub const ATTESTATION_KEY_TYPE_ECDSA256_WITH_P256_CURVE: u16 = 2;
@@ -19,9 +24,11 @@ pub const BODY_BYTE_SIZE: usize = 6;
 pub const BODY_SGX_ENCLAVE_REPORT_TYPE: u16 = 1;
 pub const BODY_TD_REPORT10_TYPE: u16 = 2;
 pub const BODY_TD_REPORT15_TYPE: u16 = 3;
+pub const BODY_TD_REPORT15_EX_TYPE: u16 = 4;
 pub const ENCLAVE_REPORT_BYTE_LEN: usize = 384;
 pub const TD_REPORT10_BYTE_LEN: usize = 584;
 pub const TD_REPORT15_BYTE_LEN: usize = 648;
+pub const TD_REPORT15_EX_BYTE_LEN: usize = 885;
 
 pub const PCK_ID_PLAIN_PPID: u16 = 1;
 pub const PCK_ID_ENCRYPTED_PPID_2048: u16 = 2;
@@ -31,10 +38,11 @@ pub const PCK_ID_PCK_CERT_CHAIN: u16 = 5;
 pub const PCK_ID_QE_REPORT_CERTIFICATION_DATA: u16 = 6;
 
 pub const ALLOWED_QUOTE_VERSIONS: [u16; 3] = [3, 4, 5];
-pub const ALLOWED_BODY_TYPES: [u16; 3] = [
+pub const ALLOWED_BODY_TYPES: [u16; 4] = [
     BODY_SGX_ENCLAVE_REPORT_TYPE,
     BODY_TD_REPORT10_TYPE,
     BODY_TD_REPORT15_TYPE,
+    BODY_TD_REPORT15_EX_TYPE,
 ];
 pub const ALLOWED_TEE_TYPES: [u32; 2] = [TEE_TYPE_SGX, TEE_TYPE_TDX];
 pub const ALLOWED_ATTESTATION_KEY_TYPES: [u16; 1] = [ECDSA_256_WITH_P256_CURVE];

@@ -1,10 +1,11 @@
+use alloc::vec::Vec;
 use anyhow::{anyhow, bail, Context, Result};
 use asn1_der::{
     typed::{DerDecodable, Sequence},
     DerObject,
 };
 
-#[cfg(feature = "default-x509")]
+#[cfg(all(feature = "default-x509", feature = "_anycrypto"))]
 use crate::configs::DefaultConfig;
 use crate::{
     config::{Config, ParsedCert, PckCa, X509Codec},
@@ -14,7 +15,7 @@ use crate::{
     utils,
 };
 
-/// Parsed values from the Intel SGX extension.
+/// Parsed values from the Intel SGX extension in a PCK certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PckExtension {
     pub ppid: Vec<u8>,
@@ -25,6 +26,15 @@ pub struct PckExtension {
     pub sgx_type: u64,
     pub platform_instance_id: Option<Vec<u8>>,
     pub raw_extension: Vec<u8>,
+    /// Whether the platform can be extended with additional packages
+    /// (Platform CA certs only; `None` for Processor CA certs)
+    pub dynamic_platform: Option<bool>,
+    /// Whether platform root keys are cached by SGX Registration Backend
+    /// (Platform CA certs only; `None` for Processor CA certs)
+    pub cached_keys: Option<bool>,
+    /// Whether SMT (simultaneous multithreading / hyperthreading) is enabled
+    /// (Platform CA certs only; `None` for Processor CA certs)
+    pub smt_enabled: Option<bool>,
 }
 
 impl PckExtension {
@@ -33,7 +43,9 @@ impl PckExtension {
     /// The search is recursive: nested SEQUENCE containers are walked
     /// automatically so the caller only needs to supply the leaf OID.
     pub fn get_value(&self, oid: &const_oid::ObjectIdentifier) -> Result<Option<Vec<u8>>> {
-        let obj = DerObject::decode(&self.raw_extension).context("Failed to decode DER object")?;
+        let obj = DerObject::decode(&self.raw_extension)
+            .map_err(anyhow::Error::msg)
+            .context("Failed to decode DER object")?;
         find_recursive(oid, obj, 0)
     }
 }
@@ -79,6 +91,20 @@ pub fn parse_pck_extension_with<C: Config>(cert_der: &[u8]) -> Result<PckExtensi
     let sgx_type = decode_enumerated(&find_extension_required(&[oids::SGX_TYPE], &extension)?)?;
     let platform_instance_id = find_extension_optional(&[oids::PLATFORM_INSTANCE_ID], &extension)?;
 
+    // Configuration flags (only present in Platform CA certs, under OID 1.2.840.113741.1.13.1.7)
+    let dynamic_platform =
+        find_extension_optional(&[oids::CONFIGURATION, oids::DYNAMIC_PLATFORM], &extension)?
+            .map(|v| decode_boolean(&v))
+            .transpose()?;
+    let cached_keys =
+        find_extension_optional(&[oids::CONFIGURATION, oids::CACHED_KEYS], &extension)?
+            .map(|v| decode_boolean(&v))
+            .transpose()?;
+    let smt_enabled =
+        find_extension_optional(&[oids::CONFIGURATION, oids::SMT_ENABLED], &extension)?
+            .map(|v| decode_boolean(&v))
+            .transpose()?;
+
     Ok(PckExtension {
         ppid,
         cpu_svn,
@@ -88,6 +114,9 @@ pub fn parse_pck_extension_with<C: Config>(cert_der: &[u8]) -> Result<PckExtensi
         sgx_type,
         platform_instance_id,
         raw_extension: extension,
+        dynamic_platform,
+        cached_keys,
+        smt_enabled,
     })
 }
 
@@ -95,7 +124,7 @@ pub fn parse_pck_extension_with<C: Config>(cert_der: &[u8]) -> Result<PckExtensi
 ///
 /// Uses the audited [`DefaultConfig`]. For a custom backend, use
 /// [`parse_pck_extension_with`].
-#[cfg(feature = "default-x509")]
+#[cfg(all(feature = "default-x509", feature = "_anycrypto"))]
 pub fn parse_pck_extension(cert_der: &[u8]) -> Result<PckExtension> {
     parse_pck_extension_with::<DefaultConfig>(cert_der)
 }
@@ -114,7 +143,7 @@ pub fn parse_pck_extension_from_pem_with<C: Config>(pem_data: &[u8]) -> Result<P
 /// The first (leaf) certificate in the chain is used. Uses the audited
 /// [`DefaultConfig`]. For a custom backend, use
 /// [`parse_pck_extension_from_pem_with`].
-#[cfg(feature = "default-x509")]
+#[cfg(all(feature = "default-x509", feature = "_anycrypto"))]
 pub fn parse_pck_extension_from_pem(pem_data: &[u8]) -> Result<PckExtension> {
     parse_pck_extension_from_pem_with::<DefaultConfig>(pem_data)
 }
@@ -134,7 +163,7 @@ pub fn pck_ca_with<C: Config>(cert_der: &[u8]) -> Result<PckCa> {
 }
 
 /// [`pck_ca_with`] under the audited [`DefaultConfig`].
-#[cfg(feature = "default-x509")]
+#[cfg(all(feature = "default-x509", feature = "_anycrypto"))]
 pub fn pck_ca(cert_der: &[u8]) -> Result<PckCa> {
     pck_ca_with::<DefaultConfig>(cert_der)
 }
@@ -150,7 +179,7 @@ pub fn quote_fmspc_with<C: Config>(quote: &Quote) -> Result<Fmspc> {
 }
 
 /// [`quote_fmspc_with`] under the audited [`DefaultConfig`].
-#[cfg(feature = "default-x509")]
+#[cfg(all(feature = "default-x509", feature = "_anycrypto"))]
 pub fn quote_fmspc(quote: &Quote) -> Result<Fmspc> {
     quote_fmspc_with::<DefaultConfig>(quote)
 }
@@ -165,7 +194,7 @@ pub fn quote_ca_with<C: Config>(quote: &Quote) -> Result<PckCa> {
 }
 
 /// [`quote_ca_with`] under the audited [`DefaultConfig`].
-#[cfg(feature = "default-x509")]
+#[cfg(all(feature = "default-x509", feature = "_anycrypto"))]
 pub fn quote_ca(quote: &Quote) -> Result<PckCa> {
     quote_ca_with::<DefaultConfig>(quote)
 }
@@ -182,9 +211,13 @@ fn find_extension_optional(
     path: &[const_oid::ObjectIdentifier],
     extension: &[u8],
 ) -> Result<Option<Vec<u8>>> {
-    let mut obj = DerObject::decode(extension).context("Failed to decode DER object")?;
+    let mut obj = DerObject::decode(extension)
+        .map_err(anyhow::Error::msg)
+        .context("Failed to decode DER object")?;
     for oid in path {
-        let seq = Sequence::load(obj).context("Failed to load sequence")?;
+        let seq = Sequence::load(obj)
+            .map_err(anyhow::Error::msg)
+            .context("Failed to load sequence")?;
         match sub_object_opt(oid, seq)? {
             Some(value) => obj = value,
             None => return Ok(None),
@@ -197,13 +230,19 @@ fn sub_object_opt<'a>(
     oid: &const_oid::ObjectIdentifier,
     seq: Sequence<'a>,
 ) -> Result<Option<DerObject<'a>>> {
-    for idx in 0..seq.len() {
-        let entry = seq
-            .get(idx)
-            .context("Failed to read entry inside Intel extension")?;
-        let entry_seq = Sequence::load(entry).context("Failed to load nested sequence")?;
-        let name = entry_seq.get(0).context("Failed to read OID")?;
-        let value = entry_seq.get(1).context("Failed to read value")?;
+    for entry in utils::seq_entries(&seq) {
+        let entry = entry.context("Failed to read entry inside Intel extension")?;
+        let entry_seq = Sequence::load(entry)
+            .map_err(anyhow::Error::msg)
+            .context("Failed to load nested sequence")?;
+        let name = entry_seq
+            .get(0)
+            .map_err(anyhow::Error::msg)
+            .context("Failed to read OID")?;
+        let value = entry_seq
+            .get(1)
+            .map_err(anyhow::Error::msg)
+            .context("Failed to read value")?;
         if name.value() == oid.as_bytes() {
             return Ok(Some(value));
         }
@@ -223,11 +262,8 @@ fn find_recursive<'a>(
         Ok(s) => s,
         Err(_) => return Ok(None),
     };
-    for idx in 0..seq.len() {
-        let entry = match seq.get(idx) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
+    for entry in utils::seq_entries(&seq) {
+        let Ok(entry) = entry else { continue };
         let entry_seq = match Sequence::load(entry) {
             Ok(s) => s,
             Err(_) => continue,
@@ -254,6 +290,14 @@ fn find_recursive<'a>(
         }
     }
     Ok(None)
+}
+
+fn decode_boolean(bytes: &[u8]) -> Result<bool> {
+    match bytes[..] {
+        [0x00] => Ok(false),
+        [_] => Ok(true),
+        _ => bail!("Unexpected BOOLEAN length: {}", bytes.len()),
+    }
 }
 
 fn decode_enumerated(bytes: &[u8]) -> Result<u64> {
